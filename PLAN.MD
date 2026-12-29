@@ -455,7 +455,9 @@ Nên dùng khoảng thời gian nửa mở `[from, to)` để tránh lỗi ở r
 
 Công thức:
 
-\\[ Balance = OpeningBalance + \sum LedgerEntries \\]
+$$
+Balance = OpeningBalance + \sum LedgerEntries
+$$
 
 Trong đó:
 
@@ -503,7 +505,60 @@ Tổng tài sản giữa các ví không thay đổi khi thực hiện chuyển 
 
 ### **4.1.2. Sơ đồ kiến trúc hệ thống**
 
-Post-MVP InfrastructureData LayerBackend Layer - Express Modular MonolithFrontend LayerRedisBullMQObject StorageAI / OCR ProviderMongoDBAudit LogsSecurity MiddlewareAuth ModuleUser ModuleWallet ModuleTransaction ModuleBudget ModuleReport ModuleBusiness ServicesReact + ViteRedux ToolkitAPI ClientEnd UserHTTPS REST API
+```mermaid
+flowchart TB
+    U[End User]
+    subgraph FE["Frontend Layer"]
+        REACT[React + Vite]
+        REDUX[Redux Toolkit]
+        API[API Client]
+        REACT --> REDUX
+        REDUX --> API
+    end
+
+    subgraph BE["Backend Layer - Express Modular Monolith"]
+        MW[Security Middleware]
+        AUTH[Auth Module]
+        USER[User Module]
+        WALLET[Wallet Module]
+        TRANS[Transaction Module]
+        BUDGET[Budget Module]
+        REPORT[Report Module]
+        SERVICE[Business Services]
+        MW --> AUTH
+        MW --> USER
+        MW --> WALLET
+        MW --> TRANS
+        MW --> BUDGET
+        MW --> REPORT
+        TRANS --> SERVICE
+        WALLET --> SERVICE
+        BUDGET --> SERVICE
+        REPORT --> SERVICE
+    end
+
+    subgraph DB["Data Layer"]
+        MONGO[(MongoDB)]
+        AUDIT[(Audit Logs)]
+    end
+
+    subgraph OPTIONAL["Post-MVP Infrastructure"]
+        REDIS[(Redis)]
+        QUEUE[BullMQ]
+        STORAGE[(Object Storage)]
+        AI[AI / OCR Provider]
+        REDIS --> QUEUE
+        QUEUE --> AI
+        QUEUE --> STORAGE
+    end
+
+    U --> REACT
+    API -->|HTTPS REST API| MW
+    SERVICE --> MONGO
+    AUTH --> MONGO
+    MW --> AUDIT
+    SERVICE -.-> QUEUE
+```
 
 ### **4.1.3. Backend Modular Monolith**
 
@@ -593,7 +648,93 @@ Post-MVP bổ sung:
 
 ### **4.2.2. Entity Relationship Diagram**
 
-USERSObjectId_idPKstringemailUKstringpasswordHashstringnamestringrolestringtimezonestringstatusWALLETSObjectId_idPKObjectIduserIdFKstringnamestringtypestringcurrencystringopeningBalanceMinorstringstatusCATEGORIESObjectId_idPKObjectIduserIdFKstringnamestringtypebooleanisDefaultTRANSACTIONSObjectId_idPKObjectIduserIdFKObjectIdcategoryIdFKstringtypedatetimeoccurredAtstringnotestringstatusBUDGETSObjectId_idPKObjectIduserIdFKObjectIdcategoryIdFKstringamountMinordatetimestartDatedatetimeendDateREFRESH_TOKENSObjectId_idPKObjectIduserIdFKstringtokenHashdatetimeexpiresAtdatetimerevokedAtAUDIT_LOGSObjectId_idPKObjectIduserIdFKstringactionstringentityTypeObjectIdentityIddatetimecreatedAtLEDGER_ENTRIESObjectId_idPKObjectIdtransactionIdFKObjectIdwalletIdFKstringamountMinorstringcurrencydatetimecreatedAtownscreatesrecordsdefineshasgeneratesclassifiesgeneratescontainslimits
+```mermaid
+erDiagram
+    USERS ||--o{ WALLETS : owns
+    USERS ||--o{ CATEGORIES : creates
+    USERS ||--o{ TRANSACTIONS : records
+    USERS ||--o{ BUDGETS : defines
+    USERS ||--o{ REFRESH_TOKENS : has
+    USERS ||--o{ AUDIT_LOGS : generates
+
+    CATEGORIES ||--o{ TRANSACTIONS : classifies
+    TRANSACTIONS ||--|{ LEDGER_ENTRIES : generates
+    WALLETS ||--o{ LEDGER_ENTRIES : contains
+    CATEGORIES ||--o{ BUDGETS : limits
+
+    USERS {
+        ObjectId _id PK
+        string email UK
+        string passwordHash
+        string name
+        string role
+        string timezone
+        string status
+    }
+
+    WALLETS {
+        ObjectId _id PK
+        ObjectId userId FK
+        string name
+        string type
+        string currency
+        string openingBalanceMinor
+        string status
+    }
+
+    CATEGORIES {
+        ObjectId _id PK
+        ObjectId userId FK
+        string name
+        string type
+        boolean isDefault
+    }
+
+    TRANSACTIONS {
+        ObjectId _id PK
+        ObjectId userId FK
+        ObjectId categoryId FK
+        string type
+        datetime occurredAt
+        string note
+        string status
+    }
+
+    LEDGER_ENTRIES {
+        ObjectId _id PK
+        ObjectId transactionId FK
+        ObjectId walletId FK
+        string amountMinor
+        string currency
+        datetime createdAt
+    }
+
+    BUDGETS {
+        ObjectId _id PK
+        ObjectId userId FK
+        ObjectId categoryId FK
+        string amountMinor
+        datetime startDate
+        datetime endDate
+    }
+
+    REFRESH_TOKENS {
+        ObjectId _id PK
+        ObjectId userId FK
+        string tokenHash
+        datetime expiresAt
+        datetime revokedAt
+    }
+
+    AUDIT_LOGS {
+        ObjectId _id PK
+        ObjectId userId FK
+        string action
+        string entityType
+        ObjectId entityId
+        datetime createdAt
+    }
+```
 
 **Lưu ý:** Sơ đồ thể hiện quan hệ logic. MongoDB không tự động thực thi Foreign Key như hệ quản trị quan hệ; Backend phải đảm bảo tính toàn vẹn tham chiếu.
 
@@ -742,7 +883,36 @@ Post-MVP:
 
 ### **4.3.3. Luồng xử lý bảo mật**
 
-MongoDBAuth ServiceExpress APIReact FrontendMongoDBAuth ServiceExpress APIReact FrontendUserLogin email/passwordPOST /auth/loginValidate credentialsFind userUser + passwordHashVerify passwordGenerate Access + Refresh TokenSave refresh token hashAccess Token + HttpOnly Refresh CookieRequest with Access TokenVerify JWTCheck role + ownershipQuery authorized resourceDataResponsePOST /auth/refreshValidate + rotate refresh tokenRevoke old token / save new hashNew access token + refresh cookieUser
+```mermaid
+sequenceDiagram
+    actor User
+    participant FE as React Frontend
+    participant API as Express API
+    participant AUTH as Auth Service
+    participant DB as MongoDB
+
+    User->>FE: Login email/password
+    FE->>API: POST /auth/login
+    API->>AUTH: Validate credentials
+    AUTH->>DB: Find user
+    DB-->>AUTH: User + passwordHash
+    AUTH->>AUTH: Verify password
+    AUTH->>AUTH: Generate Access + Refresh Token
+    AUTH->>DB: Save refresh token hash
+    API-->>FE: Access Token + HttpOnly Refresh Cookie
+
+    FE->>API: Request with Access Token
+    API->>API: Verify JWT
+    API->>API: Check role + ownership
+    API->>DB: Query authorized resource
+    DB-->>API: Data
+    API-->>FE: Response
+
+    FE->>API: POST /auth/refresh
+    API->>AUTH: Validate + rotate refresh token
+    AUTH->>DB: Revoke old token / save new hash
+    API-->>FE: New access token + refresh cookie
+```
 
 ### **4.3.4. JWT / Refresh Token Strategy**
 
@@ -790,13 +960,11 @@ Không được chỉ truy vấn theo `_id` rồi tin rằng người dùng có 
 
 Phải kiểm tra quyền sở hữu cho tất cả tài nguyên liên quan: ví, giao dịch, danh mục tùy chỉnh, ngân sách, hóa đơn và báo cáo.
 
-Đây là yêu cầu quan trọng để phòng tránh Broken Object Level Authorization (BOLA), một rủi ro được OWASP nhấn mạnh trong API Security Top 10.&#x20;
+Đây là yêu cầu quan trọng để phòng tránh Broken Object Level Authorization (BOLA), một rủi ro được OWASP nhấn mạnh trong API Security Top 10.;
 
-[image](https://www.google.com/s2/favicons?domain=https://api-security.owasp.org\&sz=32)
-
-OWASP API Security Top 10+1
-
-
+> [!IMPORTANT]
+> * <img src="https://www.google.com/s2/favicons?domain=https://api-security.owasp.org\&sz=32" width="14" height="14" alt="OWASP" /> [API1:2023 Broken Object Level Authorization](https://api-security.owasp.org/editions/2023/en/0xa1-broken-object-level-authorization/)
+> * <img src="https://www.google.com/s2/favicons?domain=https://api-security.owasp.org\&sz=32" width="14" height="14" alt="OWASP" /> [OWASP Top 10 API Security Risks – 2023](https://api-security.owasp.org/editions/2023/en/0x11-t10/)
 
 ### **4.3.6. Rate Limiting và Audit Log**
 
@@ -828,16 +996,32 @@ Không ghi log:
 
 ## **4.4. Data Flow – Luồng tạo giao dịch**
 
-User enters transactionFrontend validationPOST /api/v1/transactionsAuthentication middlewareOwnership validationBusiness validationTransaction valid?Return validation errorStart MongoDB transactionCreate Transaction documentCreate Ledger EntryCommit database transactionUpdate cached balance ifenabledReturn success responseRefresh Dashboard /Transaction listSchedule async notificationNoYes
+```mermaid
+flowchart TD
+    A[User enters transaction] --> B[Frontend validation]
+    B --> C[POST /api/v1/transactions]
+    C --> D[Authentication middleware]
+    D --> E[Ownership validation]
+    E --> F[Business validation]
+    F --> G{Transaction valid?}
+    G -->|No| H[Return validation error]
+    G -->|Yes| I[Start MongoDB transaction]
+    I --> J[Create Transaction document]
+    J --> K[Create Ledger Entry]
+    K --> L[Commit database transaction]
+    L --> M[Update cached balance if enabled]
+    M --> N[Return success response]
+    N --> O[Refresh Dashboard / Transaction list]
+    L --> P[Schedule async notification]
+```
 
 **Nguyên tắc:** Tạo Transaction và Ledger Entry phải nằm trong cùng một database transaction. Không được để trường hợp tạo thành công giao dịch nhưng thất bại khi tạo bút toán.
 
-MongoDB hỗ trợ multi-document ACID transactions, tuy nhiên môi trường triển khai phải hỗ trợ replica set hoặc sharded cluster; standalone MongoDB không hỗ trợ multi-document transactions.&#x20;
+MongoDB hỗ trợ multi-document ACID transactions, tuy nhiên môi trường triển khai phải hỗ trợ replica set hoặc sharded cluster; standalone MongoDB không hỗ trợ multi-document transactions.
 
-[image](https://www.google.com/s2/favicons?domain=https://www.mongodb.com\&sz=32)
-
-MongoDB Docs+1
-
+> [!IMPORTANT]
+> * <img src="https://www.google.com/s2/favicons?domain=https://www.mongodb.com\&sz=32" width="14" height="14" alt="MongoDB" /> [MongoDB Docs: Multi-Document ACID Transactions](https://www.mongodb.com/docs/manual/core/transactions/)
+> * <img src="https://www.google.com/s2/favicons?domain=https://www.mongodb.com\&sz=32" width="14" height="14" alt="MongoDB" /> [MongoDB Docs: Production Considerations for Transactions](https://www.mongodb.com/docs/manual/core/transactions-production-consideration/)
 
 
 ## **4.5. Non-Functional Requirements (NFR)**
@@ -891,11 +1075,9 @@ Tham chiếu triển khai:
 
 Tại thời điểm lập kế hoạch, OWASP ASVS 5.0.0 là phiên bản stable được công bố chính thức.&#x20;
 
-[image](https://www.google.com/s2/favicons?domain=https://asvs.owasp.org\&sz=32)
-
-OWASP Application Security Verification Standard+1
-
-
+> [!NOTE]
+> * <img src="https://www.google.com/s2/favicons?domain=https://asvs.owasp.org\&sz=32" width="14" height="14" alt="OWASP ASVS" /> [OWASP Application Security Verification Standard (ASVS)](https://asvs.owasp.org/)
+> * <img src="https://www.google.com/s2/favicons?domain=https://asvs.owasp.org\&sz=32" width="14" height="14" alt="GitHub" /> [OWASP ASVS Releases (v5.0.0)](https://github.com/OWASP/ASVS/releases)
 
 Tài liệu tham khảo:
 
