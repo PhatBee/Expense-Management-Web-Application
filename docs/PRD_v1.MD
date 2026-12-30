@@ -282,6 +282,7 @@ Các giá trị là đề xuất cấu hình, chưa phải quyết định đư�
 ### **2.1.6. Business Flow – Register & Verify**
 
 ```mermaid
+%%{init: {"maxTextSize": 500000}}%%
 sequenceDiagram
     actor U as User
     participant FE as React
@@ -311,6 +312,7 @@ sequenceDiagram
 ### **2.1.7. Business Flow – Refresh Token Rotation**
 
 ```mermaid
+%%{init: {"maxTextSize": 500000}}%%
 sequenceDiagram
     actor U as User
     participant FE as Frontend
@@ -628,6 +630,7 @@ $$
 #### **Sequence Diagram – Transfer**
 
 ```mermaid
+%%{init: {"maxTextSize": 500000}}%%
 sequenceDiagram
     actor U as User
     participant FE as React
@@ -739,6 +742,7 @@ $$
 #### **Sequence Diagram – Edit / Reverse**
 
 ```mermaid
+%%{init: {"maxTextSize": 500000}}%%
 sequenceDiagram
     actor U as User
     participant API as Express API
@@ -1025,6 +1029,7 @@ Phần này mô tả luồng nghiệp vụ ở mức sản phẩm, chưa đi sâ
 **Business Flow ID:** `BF-001`
 
 ```mermaid
+%%{init: {"maxTextSize": 500000}}%%
 flowchart TD
     A[User opens Wallet Management] --> B[Select Create Wallet]
     B --> C[Enter wallet information]
@@ -1065,6 +1070,7 @@ Nếu tạo ví thành công nhưng không thể ghi nhận Opening Balance, to�
 **Business Flow ID:** `BF-002`
 
 ```mermaid
+%%{init: {"maxTextSize": 500000}}%%
 flowchart TD
     A[Create Income] --> B[Select wallet]
     B --> C[Select income category]
@@ -1093,6 +1099,7 @@ flowchart TD
 **Business Flow ID:** `BF-003`
 
 ```mermaid
+%%{init: {"maxTextSize": 500000}}%%
 flowchart TD
     A[Create Expense] --> B[Select wallet]
     B --> C[Select expense category]
@@ -1188,6 +1195,7 @@ Ví dụ Expense 100.000 VND:
 **Business Flow ID:** `BF-006`
 
 ```mermaid
+%%{init: {"maxTextSize": 500000}}%%
 flowchart TD
     A[User creates Budget] --> B[Select Expense Category]
     B --> C[Enter Amount and Period]
@@ -1221,6 +1229,7 @@ flowchart TD
 **Business Flow ID:** `BF-007`
 
 ```mermaid
+%%{init: {"maxTextSize": 500000}}%%
 sequenceDiagram
     actor U as User
     participant FE as React
