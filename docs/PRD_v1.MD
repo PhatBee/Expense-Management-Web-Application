@@ -282,7 +282,6 @@ Các giá trị là đề xuất cấu hình, chưa phải quyết định đư�
 ### **2.1.6. Business Flow – Register & Verify**
 
 ```mermaid
-%%{init: {"maxTextSize": 500000}}%%
 sequenceDiagram
     actor U as User
     participant FE as React
@@ -308,11 +307,11 @@ sequenceDiagram
     AUTH->>DB: Update account status
     DB-->>AUTH: User active
     API-->>FE: Verification successful
+```
 
 ### **2.1.7. Business Flow – Refresh Token Rotation**
 
 ```mermaid
-%%{init: {"maxTextSize": 500000}}%%
 sequenceDiagram
     actor U as User
     participant FE as Frontend
@@ -336,6 +335,7 @@ sequenceDiagram
         AUTH->>DB: Revoke related session
         API-->>FE: 401 Session revoked
     end
+```
 
 **Atomicity:** Việc thu hồi token cũ và tạo token mới phải được thực hiện trong cùng một transaction hoặc cơ chế atomic tương đương.
 
@@ -630,7 +630,6 @@ $$
 #### **Sequence Diagram – Transfer**
 
 ```mermaid
-%%{init: {"maxTextSize": 500000}}%%
 sequenceDiagram
     actor U as User
     participant FE as React
@@ -657,6 +656,7 @@ sequenceDiagram
         S->>DB: Abort transaction
         API-->>FE: Transfer failed
     end
+```
 
 ### **2.5.7. Adjust – Điều chỉnh số dư**
 
@@ -742,7 +742,6 @@ $$
 #### **Sequence Diagram – Edit / Reverse**
 
 ```mermaid
-%%{init: {"maxTextSize": 500000}}%%
 sequenceDiagram
     actor U as User
     participant API as Express API
@@ -781,6 +780,7 @@ sequenceDiagram
             API-->>U: Reverse failed
         end
     end
+```
 
 ### **2.5.10. Edge Cases**
 
@@ -1029,7 +1029,6 @@ Phần này mô tả luồng nghiệp vụ ở mức sản phẩm, chưa đi sâ
 **Business Flow ID:** `BF-001`
 
 ```mermaid
-%%{init: {"maxTextSize": 500000}}%%
 flowchart TD
     A[User opens Wallet Management] --> B[Select Create Wallet]
     B --> C[Enter wallet information]
@@ -1047,6 +1046,7 @@ flowchart TD
     L -->|No| M[Return business error]
     L -->|Yes| N[Change status to archived]
     N --> O[Preserve ledger and history]
+```
 
 **Preconditions:**
 
@@ -1070,7 +1070,6 @@ Nếu tạo ví thành công nhưng không thể ghi nhận Opening Balance, to�
 **Business Flow ID:** `BF-002`
 
 ```mermaid
-%%{init: {"maxTextSize": 500000}}%%
 flowchart TD
     A[Create Income] --> B[Select wallet]
     B --> C[Select income category]
@@ -1086,6 +1085,7 @@ flowchart TD
     L --> M[Create positive Ledger Entry]
     M --> N[Commit]
     N --> O[Update Dashboard and Reports]
+```
 
 **Postconditions:**
 
@@ -1099,7 +1099,6 @@ flowchart TD
 **Business Flow ID:** `BF-003`
 
 ```mermaid
-%%{init: {"maxTextSize": 500000}}%%
 flowchart TD
     A[Create Expense] --> B[Select wallet]
     B --> C[Select expense category]
@@ -1116,6 +1115,7 @@ flowchart TD
     M --> N[Commit]
     N --> O[Recalculate Budget]
     O --> P[Refresh Dashboard and Reports]
+```
 
 **Lưu ý:** Kiểm tra số dư ở bước H chỉ là kiểm tra nghiệp vụ sơ bộ. Kiểm tra cuối cùng phải được thực hiện trong vùng xử lý nguyên tử để tránh race condition.
 
@@ -1195,7 +1195,6 @@ Ví dụ Expense 100.000 VND:
 **Business Flow ID:** `BF-006`
 
 ```mermaid
-%%{init: {"maxTextSize": 500000}}%%
 flowchart TD
     A[User creates Budget] --> B[Select Expense Category]
     B --> C[Enter Amount and Period]
@@ -1211,6 +1210,7 @@ flowchart TD
     L --> M[Calculate Remaining and Usage]
     M --> N[Determine Budget Status]
     N --> O[Display Budget]
+```
 
 ### **Tính ngân sách khi Transaction thay đổi**
 
@@ -1229,7 +1229,6 @@ flowchart TD
 **Business Flow ID:** `BF-007`
 
 ```mermaid
-%%{init: {"maxTextSize": 500000}}%%
 sequenceDiagram
     actor U as User
     participant FE as React
@@ -1250,6 +1249,7 @@ sequenceDiagram
     R-->>API: Report result
     API-->>FE: Return report
     FE-->>U: Display report
+```
 
 **Ví dụ:**
 
