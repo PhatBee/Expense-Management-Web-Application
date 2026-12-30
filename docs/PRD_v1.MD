@@ -281,11 +281,59 @@ Các giá trị là đề xuất cấu hình, chưa phải quyết định đư�
 
 ### **2.1.6. Business Flow – Register & Verify**
 
-Email ProviderMongoDBAuth ServiceExpress APIReactEmail ProviderMongoDBAuth ServiceExpress APIReactUserSubmit registrationPOST /auth/registerValidate registrationCheck email uniquenessEmail availableHash passwordCreate pending userGenerate verification tokenSend verification emailRegistration acceptedClick verification linkPOST /auth/verify-emailValidate tokenUpdate account statusUser activeVerification successfulUser
+```mermaid
+sequenceDiagram
+    actor U as User
+    participant FE as React
+    participant API as Express API
+    participant AUTH as Auth Service
+    participant DB as MongoDB
+    participant MAIL as Email Provider
+
+    U->>FE: Submit registration
+    FE->>API: POST /auth/register
+    API->>AUTH: Validate registration
+    AUTH->>DB: Check email uniqueness
+    DB-->>AUTH: Email available
+    AUTH->>AUTH: Hash password
+    AUTH->>DB: Create pending user
+    AUTH->>AUTH: Generate verification token
+    AUTH->>MAIL: Send verification email
+    API-->>FE: Registration accepted
+
+    U->>FE: Click verification link
+    FE->>API: POST /auth/verify-email
+    API->>AUTH: Validate token
+    AUTH->>DB: Update account status
+    DB-->>AUTH: User active
+    API-->>FE: Verification successful
 
 ### **2.1.7. Business Flow – Refresh Token Rotation**
 
-MongoDBAuth ServiceExpressFrontendMongoDBAuth ServiceExpressFrontendalt[Token active and valid][Token expired or revoked][Token reuse detected]UserContinue sessionPOST /auth/refreshValidate refresh cookieFind token hashAtomic revoke old tokenSave new token hashGenerate new access tokenNew access token + cookie401 UnauthorizedRevoke related session401 Session revokedUser
+```mermaid
+sequenceDiagram
+    actor U as User
+    participant FE as Frontend
+    participant API as Express
+    participant AUTH as Auth Service
+    participant DB as MongoDB
+
+    U->>FE: Continue session
+    FE->>API: POST /auth/refresh
+    API->>AUTH: Validate refresh cookie
+    AUTH->>DB: Find token hash
+
+    alt Token active and valid
+        AUTH->>DB: Atomic revoke old token
+        AUTH->>DB: Save new token hash
+        AUTH->>AUTH: Generate new access token
+        API-->>FE: New access token + cookie
+    else Token expired or revoked
+        API-->>FE: 401 Unauthorized
+    else Token reuse detected
+        AUTH->>DB: Revoke related session
+        API-->>FE: 401 Session revoked
+    end
 
 **Atomicity:** Việc thu hồi token cũ và tạo token mới phải được thực hiện trong cùng một transaction hoặc cơ chế atomic tương đương.
 
@@ -520,7 +568,9 @@ Cho phép người dùng ghi nhận và quản lý các nghiệp vụ tài chín
 
 Ledger Entry:
 
-\\[ LedgerEntry.amountMinor=+AmountMinor \\]
+$$
+\text{LedgerEntry.amountMinor} = +\text{AmountMinor}
+$$
 
 ### **2.5.5. Expense**
 
@@ -544,7 +594,9 @@ Ledger Entry:
 
 Ledger Entry:
 
-\\[ LedgerEntry.amountMinor=-AmountMinor \\]
+$$
+\text{LedgerEntry.amountMinor} = -\text{AmountMinor}
+$$
 
 ### **2.5.6. Transfer**
 
@@ -559,9 +611,13 @@ Ledger Entry:
 
 Ledger:
 
-\\[ SourceEntry=-AmountMinor \\]
+$$
+\text{SourceEntry} = -\text{AmountMinor}
+$$
 
-\\[ DestinationEntry=+AmountMinor \\]
+$$
+\text{DestinationEntry} = +\text{AmountMinor}
+$$
 
 **PRD-TR-007:** Hai Ledger Entry phải được ghi nhận nguyên tử.
 
@@ -571,7 +627,33 @@ Ledger:
 
 #### **Sequence Diagram – Transfer**
 
-MongoDBTransaction ServiceExpress APIReactMongoDBTransaction ServiceExpress APIReactalt[All operations successful][Any operation fails]UserSubmit transferPOST /transactions/transfersValidate requestCheck source and destination ownershipWallet informationStart database transactionCheck source balanceCreate transfer transactionCreate source ledger (-amount)Create destination ledger (+amount)Commit transactionTransfer successfulAbort transactionTransfer failedUser
+```mermaid
+sequenceDiagram
+    actor U as User
+    participant FE as React
+    participant API as Express API
+    participant S as Transaction Service
+    participant DB as MongoDB
+
+    U->>FE: Submit transfer
+    FE->>API: POST /transactions/transfers
+    API->>S: Validate request
+    S->>DB: Check source and destination ownership
+    DB-->>S: Wallet information
+
+    S->>DB: Start database transaction
+    S->>DB: Check source balance
+    S->>DB: Create transfer transaction
+    S->>DB: Create source ledger (-amount)
+    S->>DB: Create destination ledger (+amount)
+
+    alt All operations successful
+        S->>DB: Commit transaction
+        API-->>FE: Transfer successful
+    else Any operation fails
+        S->>DB: Abort transaction
+        API-->>FE: Transfer failed
+    end
 
 ### **2.5.7. Adjust – Điều chỉnh số dư**
 
@@ -585,9 +667,13 @@ Ví dụ:
 
 Hệ thống ghi nhận:
 
-\\[ Adjustment=ActualBalance-CurrentBalance \\]
+$$
+\text{Adjustment} = \text{ActualBalance} - \text{CurrentBalance}
+$$
 
-\\[ Adjustment=950000-1000000=-50000 \\]
+$$
+\text{Adjustment} = 950000 - 1000000 = -50000
+$$
 
 **PRD-TR-010:** Adjust phải tạo Ledger Entry mới, không được ghi đè số dư hoặc sửa Ledger Entry cũ.
 
@@ -624,15 +710,21 @@ Ví dụ:
 
 Giao dịch chi tiêu ban đầu:
 
-\\[ -200000 \\]
+$$
+-200000
+$$
 
 Bút toán hoàn tác:
 
-\\[ +200000 \\]
+$$
++200000
+$$
 
 Tổng tác động:
 
-\\[ -200000+200000=0 \\]
+$$
+-200000 + 200000 = 0
+$$
 
 Đối với Transfer, Reverse phải đảo cả hai phía.
 
@@ -646,7 +738,45 @@ Tổng tác động:
 
 #### **Sequence Diagram – Edit / Reverse**
 
-MongoDBTransaction ServiceExpress APIMongoDBTransaction ServiceExpress APIalt[All successful][Failure]alt[All successful][Failure]alt[Edit transaction][Reverse transaction]UserRequest Edit / ReverseValidate authenticationCheck transaction ownershipCheck transaction statusBegin transactionReverse original ledger entriesValidate new financial impactCreate replacement ledger entriesSave audit historyCommitEdit successfulRollbackEdit failedBegin transactionCheck reversal not already performedCreate reversal ledger entriesUpdate original statusSave audit historyCommitReverse successfulRollbackReverse failedUser
+```mermaid
+sequenceDiagram
+    actor U as User
+    participant API as Express API
+    participant S as Transaction Service
+    participant DB as MongoDB
+
+    U->>API: Request Edit / Reverse
+    API->>S: Validate authentication
+    S->>DB: Check transaction ownership
+    S->>DB: Check transaction status
+
+    alt Edit transaction
+        S->>DB: Begin transaction
+        S->>DB: Reverse original ledger entries
+        S->>DB: Validate new financial impact
+        S->>DB: Create replacement ledger entries
+        S->>DB: Save audit history
+        alt All successful
+            S->>DB: Commit
+            API-->>U: Edit successful
+        else Failure
+            S->>DB: Rollback
+            API-->>U: Edit failed
+        end
+    else Reverse transaction
+        S->>DB: Begin transaction
+        S->>DB: Check reversal not already performed
+        S->>DB: Create reversal ledger entries
+        S->>DB: Update original status
+        S->>DB: Save audit history
+        alt All successful
+            S->>DB: Commit
+            API-->>U: Reverse successful
+        else Failure
+            S->>DB: Rollback
+            API-->>U: Reverse failed
+        end
+    end
 
 ### **2.5.10. Edge Cases**
 
@@ -706,11 +836,17 @@ Cho phép người dùng thiết lập hạn mức chi tiêu theo danh mục và
 
 ### **2.6.5. Calculation Rules**
 
-\\[ Spent=\sum ValidExpenseTransactions \\]
+$$
+\text{Spent} = \sum \text{ValidExpenseTransactions}
+$$
 
-\\[ Remaining=BudgetAmount-Spent \\]
+$$
+\text{Remaining} = \text{BudgetAmount} - \text{Spent}
+$$
 
-\\[ UsagePercentage=\frac{Spent}{BudgetAmount}\times100 \\]
+$$
+\text{UsagePercentage} = \frac{\text{Spent}}{\text{BudgetAmount}} \times 100
+$$
 
 ### **2.6.6. Validation**
 
@@ -746,11 +882,15 @@ Cho phép người dùng thiết lập hạn mức chi tiêu theo danh mục và
 
 Điều kiện kiểm tra:
 
-\\[ Existing.startDate\<New\.endDate \\]
+$$
+\text{Existing.startDate} < \text{New.endDate}
+$$
 
 và
 
-\\[ New\.startDate\<Existing.endDate \\]
+$$
+\text{New.startDate} < \text{Existing.endDate}
+$$
 
 Nếu cả hai điều kiện đúng, hai kỳ có giao nhau.
 
@@ -791,9 +931,13 @@ Cung cấp cái nhìn tổng quan về tình hình tài chính tại một thờ
 
 ### **2.7.3. Calculation**
 
-\\[ NetCashFlow=TotalIncome-TotalExpense \\]
+$$
+\text{NetCashFlow} = \text{TotalIncome} - \text{TotalExpense}
+$$
 
-\\[ TotalBalance=\sum BalanceOfActiveWallets \\]
+$$
+\text{TotalBalance} = \sum \text{BalanceOfActiveWallets}
+$$
 
 Dashboard phải sử dụng dữ liệu được tính từ Transaction và Ledger.
 
@@ -831,13 +975,21 @@ Cung cấp dữ liệu phân tích tài chính dựa trên lịch sử giao dị
 
 ### **2.8.3. Calculation Rules**
 
-\\[ TotalIncome=\sum IncomeEntries \\]
+$$
+\text{TotalIncome} = \sum \text{IncomeEntries}
+$$
 
-\\[ TotalExpense=\sum |ExpenseEntries| \\]
+$$
+\text{TotalExpense} = \sum |\text{ExpenseEntries}|
+$$
 
-\\[ NetCashFlow=TotalIncome-TotalExpense \\]
+$$
+\text{NetCashFlow} = \text{TotalIncome} - \text{TotalExpense}
+$$
 
-\\[ CategoryShare= \frac{CategoryExpense}{TotalExpense}\times100 \\]
+$$
+\text{CategoryShare} = \frac{\text{CategoryExpense}}{\text{TotalExpense}} \times 100
+$$
 
 ### **2.8.4. Validation**
 
@@ -872,7 +1024,24 @@ Phần này mô tả luồng nghiệp vụ ở mức sản phẩm, chưa đi sâ
 
 **Business Flow ID:** `BF-001`
 
-User opens WalletManagementSelect Create WalletEnter wallet informationValid input?Return validation errorCheck ownership and currencyCreate walletInitialize Opening BalanceSave wallet and openingbalanceReturn wallet informationUser requests ArchiveCan archive?Return business errorChange status to archivedPreserve ledger and historyNoYesNoYes
+```mermaid
+flowchart TD
+    A[User opens Wallet Management] --> B[Select Create Wallet]
+    B --> C[Enter wallet information]
+    C --> D{Valid input?}
+    D -->|No| E[Return validation error]
+    E --> C
+    D -->|Yes| F[Check ownership and currency]
+    F --> G[Create wallet]
+    G --> H[Initialize Opening Balance]
+    H --> I[Save wallet and opening balance]
+    I --> J[Return wallet information]
+
+    J --> K[User requests Archive]
+    K --> L{Can archive?}
+    L -->|No| M[Return business error]
+    L -->|Yes| N[Change status to archived]
+    N --> O[Preserve ledger and history]
 
 **Preconditions:**
 
@@ -895,7 +1064,22 @@ Nếu tạo ví thành công nhưng không thể ghi nhận Opening Balance, to�
 
 **Business Flow ID:** `BF-002`
 
-Create IncomeSelect walletSelect income categoryEnter amount and dateValidate ownershipValid?Return validation errorCheck Idempotency KeyDuplicate request?Return original resultBegin DB transactionCreate Income TransactionCreate positive Ledger EntryCommitUpdate Dashboard andReportsNoYesYesNo
+```mermaid
+flowchart TD
+    A[Create Income] --> B[Select wallet]
+    B --> C[Select income category]
+    C --> D[Enter amount and date]
+    D --> E[Validate ownership]
+    E --> F{Valid?}
+    F -->|No| G[Return validation error]
+    F -->|Yes| H[Check Idempotency Key]
+    H --> I{Duplicate request?}
+    I -->|Yes| J[Return original result]
+    I -->|No| K[Begin DB transaction]
+    K --> L[Create Income Transaction]
+    L --> M[Create positive Ledger Entry]
+    M --> N[Commit]
+    N --> O[Update Dashboard and Reports]
 
 **Postconditions:**
 
@@ -908,7 +1092,23 @@ Create IncomeSelect walletSelect income categoryEnter amount and dateValidate ow
 
 **Business Flow ID:** `BF-003`
 
-Create ExpenseSelect walletSelect expense categoryEnter amountValidate requestValid?RejectCheck current balanceSufficient balance?Reject insufficient balanceAtomic balance validationCreate TransactionCreate negative Ledger EntryCommitRecalculate BudgetRefresh Dashboard andReportsNoYesNoYes
+```mermaid
+flowchart TD
+    A[Create Expense] --> B[Select wallet]
+    B --> C[Select expense category]
+    C --> D[Enter amount]
+    D --> E[Validate request]
+    E --> F{Valid?}
+    F -->|No| G[Reject]
+    F -->|Yes| H[Check current balance]
+    H --> I{Sufficient balance?}
+    I -->|No| J[Reject insufficient balance]
+    I -->|Yes| K[Atomic balance validation]
+    K --> L[Create Transaction]
+    L --> M[Create negative Ledger Entry]
+    M --> N[Commit]
+    N --> O[Recalculate Budget]
+    O --> P[Refresh Dashboard and Reports]
 
 **Lưu ý:** Kiểm tra số dư ở bước H chỉ là kiểm tra nghiệp vụ sơ bộ. Kiểm tra cuối cùng phải được thực hiện trong vùng xử lý nguyên tử để tránh race condition.
 
@@ -918,11 +1118,17 @@ Create ExpenseSelect walletSelect expense categoryEnter amountValidate requestVa
 
 Transfer phải thỏa mãn:
 
-\\[ SourceBalance'=SourceBalance-Amount \\]
+$$
+\text{SourceBalance}' = \text{SourceBalance} - \text{Amount}
+$$
 
-\\[ DestinationBalance'=DestinationBalance+Amount \\]
+$$
+\text{DestinationBalance}' = \text{DestinationBalance} + \text{Amount}
+$$
 
-\\[ TotalAssets'=TotalAssets \\]
+$$
+\text{TotalAssets}' = \text{TotalAssets}
+$$
 
 Điều kiện cuối chỉ áp dụng khi hai ví cùng currency và không có phí hoặc điều chỉnh khác.
 
@@ -981,7 +1187,22 @@ Ví dụ Expense 100.000 VND:
 
 **Business Flow ID:** `BF-006`
 
-User creates BudgetSelect Expense CategoryEnter Amount and PeriodValidate BudgetValid?Return validation errorCheck overlapping periodsOverlap exists?Reject according to policySave BudgetRetrieve valid ExpensetransactionsCalculate SpentCalculate Remaining and UsageDetermine Budget StatusDisplay BudgetNoYesYesNo
+```mermaid
+flowchart TD
+    A[User creates Budget] --> B[Select Expense Category]
+    B --> C[Enter Amount and Period]
+    C --> D[Validate Budget]
+    D --> E{Valid?}
+    E -->|No| F[Return validation error]
+    E -->|Yes| G[Check overlapping periods]
+    G --> H{Overlap exists?}
+    H -->|Yes| I[Reject according to policy]
+    H -->|No| J[Save Budget]
+    J --> K[Retrieve valid Expense transactions]
+    K --> L[Calculate Spent]
+    L --> M[Calculate Remaining and Usage]
+    M --> N[Determine Budget Status]
+    N --> O[Display Budget]
 
 ### **Tính ngân sách khi Transaction thay đổi**
 
@@ -999,7 +1220,27 @@ User creates BudgetSelect Expense CategoryEnter Amount and PeriodValidate Budget
 
 **Business Flow ID:** `BF-007`
 
-MongoDBReport ServiceExpressReactMongoDBReport ServiceExpressReactUserSelect report date rangeRequest report with timezoneValidate date and timezoneConvert local dates to UTCBuild half-open interval [from,to)Query valid transactionsTransaction dataExclude reversed transactionsCalculate income and expenseGroup by categoryReport resultReturn reportDisplay reportUser
+```mermaid
+sequenceDiagram
+    actor U as User
+    participant FE as React
+    participant API as Express
+    participant R as Report Service
+    participant DB as MongoDB
+
+    U->>FE: Select report date range
+    FE->>API: Request report with timezone
+    API->>R: Validate date and timezone
+    R->>R: Convert local dates to UTC
+    R->>R: Build half-open interval [from,to)
+    R->>DB: Query valid transactions
+    DB-->>R: Transaction data
+    R->>R: Exclude reversed transactions
+    R->>R: Calculate income and expense
+    R->>R: Group by category
+    R-->>API: Report result
+    API-->>FE: Return report
+    FE-->>U: Display report
 
 **Ví dụ:**
 
@@ -1014,9 +1255,13 @@ Người dùng chọn ngày 29/12/2026 theo timezone `Asia/Ho_Chi_Minh`.
 
 Điều kiện truy vấn:
 
-\\[ occurredAt\geq from \\]
+$$
+\text{occurredAt} \geq \text{from}
+$$
 
-\\[ occurredAt\<to \\]
+$$
+\text{occurredAt} < \text{to}
+$$
 
 Giao dịch đúng tại `from` được tính; giao dịch đúng tại `to` không được tính vào ngày đang truy vấn.
 
@@ -1275,7 +1520,9 @@ Không được sử dụng số dư cache làm nguồn dữ liệu chính xác 
 
 Công thức chuẩn:
 
-\\[ \boxed{ Balance=OpeningBalance+\sum LedgerEntries } \\]
+$$
+\boxed{\text{Balance} = \text{OpeningBalance} + \sum \text{LedgerEntries}}
+$$
 
 Trong đó:
 
@@ -1368,11 +1615,15 @@ Recommended
 
 Quy tắc:
 
-\\[ AvailableBalance\geq TransactionAmount \\]
+$$
+\text{AvailableBalance} \geq \text{TransactionAmount}
+$$
 
 Nếu:
 
-\\[ AvailableBalance\<TransactionAmount \\]
+$$
+\text{AvailableBalance} < \text{TransactionAmount}
+$$
 
 thì hệ thống từ chối giao dịch Expense hoặc Transfer.
 
@@ -1766,9 +2017,9 @@ PLAN.MD v1.0PRD v1.0SRS v1.0Use Case SpecificationActivity DiagramsSequence Diag
 
 **PRD Approval Checklist**
 
-# **0/30**
+# **30/30**
 
-0% hoàn thành
+100% hoàn thành
 
 **A. Product Requirements**
 
