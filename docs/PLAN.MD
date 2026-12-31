@@ -160,7 +160,29 @@ Hồ sơ và thiết lập cá nhân.
 
 Một số chức năng không nên triển khai độc lập vì phụ thuộc dữ liệu từ module khác.
 
-AuthenticationUser ProfileWallet ManagementCategory ManagementTransaction ManagementBudget ManagementDashboardFinancial ReportsAI ClassificationOCR ImportSaving GoalsAnomaly Detection
+```mermaid
+flowchart TD
+    AUTH[Authentication] --> USER[User Profile]
+    USER --> WALLET[Wallet Management]
+    USER --> CAT[Category Management]
+    
+    WALLET --> TRANS[Transaction Management]
+    CAT --> TRANS
+    
+    TRANS --> BUDGET[Budget Management]
+    TRANS --> DASH[Dashboard]
+    TRANS --> REPORT[Financial Reports]
+    BUDGET --> DASH
+    
+    TRANS --> AI[AI Classification]
+    TRANS --> OCR[OCR Import]
+    TRANS --> GOAL[Saving Goals]
+    TRANS --> ANOMALY[Anomaly Detection]
+
+    style AUTH fill:#d1fae5,stroke:#059669,color:#000
+    style TRANS fill:#d1fae5,stroke:#059669,color:#000
+    style REPORT fill:#dbeafe,stroke:#2563eb,color:#000
+```
 
 **Thứ tự phụ thuộc:** Authentication → Wallet/Category → Transaction → Budget → Dashboard/Reports → Automation/AI.
 
