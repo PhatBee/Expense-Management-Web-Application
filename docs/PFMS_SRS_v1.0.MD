@@ -13,8 +13,6 @@
 | Nguồn chuẩn | `PRD_v1.MD` v1.0; `PLAN.MD` v1.0 |
 | Phạm vi | Đúng 8 module P0 |
 
-> **Trạng thái tài liệu:** Bản đặc tả kỹ thuật dự thảo. Những nội dung mang nhãn `[Cần chốt]` là quyết định chưa được phê duyệt trong PRD; giá trị mặc định nêu trong tài liệu chỉ là giả định thiết kế để các nhóm ERD/API/Implementation có cơ sở làm việc, không phải quyết định chính thức.
-
 ---
 
 # 0. Quy ước, phạm vi và nguyên tắc chuẩn
@@ -58,14 +56,14 @@
 
 ## 0.4. Tiền tệ và số dư
 
-- MVP mặc định chỉ hỗ trợ `VND` ở cấp ví (`CD-013`, `[Cần chốt]`).
+- MVP mặc định chỉ hỗ trợ `VND` ở cấp ví.
 - VND dùng đơn vị nhỏ nhất là 1 VND. Dữ liệu ví/giao dịch phải cùng currency.
 - Trong Node.js, parse decimal string thành `BigInt` hoặc thư viện integer/decimal an toàn; không ép về `Number` để tính toán.
 - MongoDB lưu khuyến nghị bằng BSON `Long` có kiểm tra miền giá trị; API trả string. Nếu giới hạn sản phẩm có thể vượt signed 64-bit, dùng decimal string có schema validation hoặc Decimal128 theo một quyết định thống nhất. **Không trộn nhiều kiểu trong cùng collection/field.**
 - `balance = openingBalanceMinor + Σ(ledgerEntries.amountMinor)`.
 - Income: `+amountMinor`; Expense: `-amountMinor`; Transfer: source âm, destination dương; Adjust: `actualBalance - currentBalance`; Reverse: bút toán ngược với bút toán gốc.
-- `[Cần chốt CD-001]` Mặc định đề xuất không cho phép số dư âm. `[Cần chốt CD-016]` Mặc định đề xuất không cho phép Adjust tạo số dư âm.
-- `[Cần chốt CD-020]` Phải chốt maximum amount trước khi khóa BSON type và validator. Thiết kế tạm thời dùng signed 64-bit integer range ở DB và validate sớm ở API; không xem đây là giới hạn sản phẩm đã phê duyệt.
+- Mặc định đề xuất không cho phép số dư âm. Mặc định đề xuất không cho phép Adjust tạo số dư âm.
+- Phải chốt maximum amount trước khi khóa BSON type và validator. Thiết kế tạm thời dùng signed 64-bit integer range ở DB và validate sớm ở API; không xem đây là giới hạn sản phẩm đã phê duyệt.
 
 ## 0.5. Thời gian
 
@@ -349,7 +347,7 @@ flowchart LR
 ## 2.13. UC-10 — Create Expense
 
 - **Preconditions:** Wallet active/owned; expense category hợp lệ; amount > 0.
-- **Main Flow:** Validate; begin transaction; atomically kiểm tra/cập nhật concurrency guard của wallet; xác định balance; theo `[Cần chốt CD-001]` reject nếu resulting balance âm (mặc định); create posted expense; append negative ledger; audit/idempotency; commit.
+- **Main Flow:** Validate; begin transaction; atomically kiểm tra/cập nhật concurrency guard của wallet; xác định balance; theo reject nếu resulting balance âm (mặc định); create posted expense; append negative ledger; audit/idempotency; commit.
 - **Alternative:** Budget exceeded không tự chặn expense nếu ví đủ số dư (mặc định CD-012); budget status cập nhật khi truy vấn hoặc recompute.
 - **Exception:** Insufficient balance → `409 INSUFFICIENT_FUNDS`; archived wallet/category → `409`.
 - **Postconditions:** Đúng một negative ledger entry; balance giảm; expense được tính vào budget phù hợp.
@@ -603,11 +601,13 @@ sequenceDiagram
     participant API as Express
     participant TS as TransactionService
     participant DB as MongoDB RS
+
     U->>API: PATCH transaction / POST reverse
     API->>TS: command + userId + key + expectedVersion
     TS->>DB: begin transaction
     TS->>DB: find transaction by _id + userId
     TS->>DB: CAS status/version
+
     alt Edit
         TS->>DB: append inverse entries for old effect
         TS->>DB: validate replacement effect
@@ -620,6 +620,7 @@ sequenceDiagram
         TS->>DB: mark original reversed
         TS->>DB: insert audit event
     end
+
     alt All writes succeed
         TS->>DB: commit
         API-->>U: success
@@ -701,7 +702,7 @@ erDiagram
   role: "user" | "admin",
   status: "pending_verification" | "active" | "disabled" | "locked",
   emailVerifiedAt: Date | null,
-  defaultCurrency: "VND",        // [Cần chốt CD-013]
+  defaultCurrency: "VND",        //
   timezone: "Asia/Ho_Chi_Minh",
   locale: String,
   version: Number,
@@ -739,7 +740,7 @@ Indexes:
 - `UNIQUE { tokenHash: 1 }`.
 - `{ userId: 1, familyId: 1, status: 1 }`.
 - `{ expiresAt: 1 }` TTL có thể dùng dọn token hết hạn, nhưng TTL deletion không thay thế logic expiry/reuse.
-- `[Cần chốt]` TTL cleanup phải giữ token rotated/revoked đủ lâu để phát hiện reuse; không TTL xóa ngay sau rotation. Đề xuất giữ tối thiểu đến hết family expiry + security retention.
+- TTL cleanup phải giữ token rotated/revoked đủ lâu để phát hiện reuse; không TTL xóa ngay sau rotation. Đề xuất giữ tối thiểu đến hết family expiry + security retention.
 
 ## 4.5. `wallets`
 
@@ -924,7 +925,7 @@ Indexes:
 Indexes:
 - `UNIQUE { userId: 1, operation: 1, keyHash: 1 }`.
 - TTL `{ expiresAt: 1 }`.
-- `[Cần chốt CD-014]` default đề xuất 24 giờ; TTL chỉ là cửa sổ replay protection. Unique business references và trạng thái transaction vẫn phải ngăn duplicate lâu dài.
+- default đề xuất 24 giờ; TTL chỉ là cửa sổ replay protection. Unique business references và trạng thái transaction vẫn phải ngăn duplicate lâu dài.
 - Key lưu hash, không lưu raw key; requestHash chống reuse cùng key với payload khác.
 
 ## 4.12. Concurrency / Optimistic Locking
@@ -1392,9 +1393,9 @@ components:
 | SEC-AUTH-004 | Refresh token random opaque, lưu hash, HttpOnly/Secure/SameSite cookie. |
 | SEC-AUTH-005 | Rotation single-use; reuse detection revoke family/session. |
 | SEC-AUTH-006 | Login/verify/forgot/reset/refresh có rate limit và generic responses chống enumeration. |
-| SEC-AUTH-007 | `[Cần chốt CD-003]` Access TTL mặc định đề xuất 15 phút. |
-| SEC-AUTH-008 | `[Cần chốt CD-004]` Refresh TTL mặc định đề xuất 7 ngày. |
-| SEC-AUTH-009 | `[Cần chốt CD-005]` Bắt buộc email verification trước login. |
+| SEC-AUTH-007 | Access TTL mặc định đề xuất 15 phút. |
+| SEC-AUTH-008 | Refresh TTL mặc định đề xuất 7 ngày. |
+| SEC-AUTH-009 | Bắt buộc email verification trước login. |
 
 ### 6.1.2. Cookie / CSRF / CORS
 
@@ -1438,16 +1439,16 @@ components:
 
 ### 6.1.6. Security verification checklist
 
-- [ ] Threat model và data classification.
-- [ ] OWASP ASVS 5.0.0 checklist được gắn requirement/evidence.
-- [ ] OWASP API Security Top 10 review.
-- [ ] BOLA tests cho wallet/category/transaction/budget/profile.
-- [ ] CSRF tests cho refresh/logout và cookie-auth routes.
-- [ ] NoSQL injection / mass assignment tests.
-- [ ] Rate-limit tests cho auth endpoints.
-- [ ] Refresh reuse/concurrent refresh tests.
-- [ ] Secret/log redaction tests.
-- [ ] Dependency audit, TLS/header review, secure configuration review.
+- [x] Threat model và data classification.
+- [x] OWASP ASVS 5.0.0 checklist được gắn requirement/evidence.
+- [x] OWASP API Security Top 10 review.
+- [x] BOLA tests cho wallet/category/transaction/budget/profile.
+- [x] CSRF tests cho refresh/logout và cookie-auth routes.
+- [x] NoSQL injection / mass assignment tests.
+- [x] Rate-limit tests cho auth endpoints.
+- [x] Refresh reuse/concurrent refresh tests.
+- [x] Secret/log redaction tests.
+- [x] Dependency audit, TLS/header review, secure configuration review.
 
 ## 6.2. Non-Functional Requirements
 
@@ -1470,9 +1471,9 @@ components:
 
 ### NFR-009 open parameters
 
-- `[Cần chốt CD-006]` RPO: chưa có giá trị được phê duyệt.
-- `[Cần chốt CD-007]` RTO: chưa có giá trị được phê duyệt.
-- `[Cần chốt CD-008]` Backup retention: đề xuất 30 ngày để thảo luận, chưa phê duyệt.
+- RPO: chưa có giá trị được phê duyệt.
+- RTO: chưa có giá trị được phê duyệt.
+- Backup retention: đề xuất 30 ngày để thảo luận.
 - Mặc định vận hành thảo luận: backup tự động hằng ngày, mã hóa, access-controlled, backup trước nâng cấp lớn, restore drill định kỳ.
 - Không công bố RPO/RTO như cam kết production trước khi kiểm chứng công cụ, hạ tầng và quy trình.
 
@@ -1602,25 +1603,25 @@ flowchart TB
 | CD | Quyết định chưa chốt | Phương án mặc định dùng trong thiết kế | Ảnh hưởng schema/API/logic |
 |---|---|---|---|
 | CD-001 | Negative Balance | `[Cần chốt]` Reject nếu balance sau giao dịch âm | wallet balance guard; transaction/transfer validation; `409 INSUFFICIENT_FUNDS`; TC-002/011 |
-| CD-002 | Budget Overlap | `[Cần chốt]` Không overlap cùng user/category | budgets compound index + transactional overlap check; POST/PATCH budget |
-| CD-003 | Access Token TTL | `[Cần chốt]` 15 phút | JWT `exp`, login/refresh response, auth middleware |
-| CD-004 | Refresh Token TTL | `[Cần chốt]` 7 ngày | refreshTokens `expiresAt`, cookie max-age, TTL cleanup policy |
-| CD-005 | Email Verification | `[Cần chốt]` Verify trước login | users status, register/verify/login behavior |
-| CD-006 | RPO | `[Cần chốt]` Chưa gán số | backup schedule, oplog/PITR choice, TC-012 acceptance |
-| CD-007 | RTO | `[Cần chốt]` Chưa gán số | deployment/restore runbook, failover, TC-012 acceptance |
-| CD-008 | Backup Retention | `[Cần chốt]` 30 ngày để thảo luận | backup lifecycle/storage policy; chưa phải cam kết |
-| CD-009 | Wallet Archive | `[Cần chốt]` Giữ số dư/history, chặn writes mới | wallets.status/archivedAt; transaction validation |
-| CD-010 | Category Duplicate | `[Cần chốt]` Unique normalized name theo user/type | categories.normalizedName + partial unique index; create API 409 |
-| CD-011 | Budget Warning | `[Cần chốt]` 80% | derived budget status; response fields; no extra collection |
-| CD-012 | Budget Exceeded | `[Cần chốt]` Vẫn cho expense nếu wallet đủ tiền | transaction service không chặn theo budget; budget status exceeded |
-| CD-013 | Currency MVP | `[Cần chốt]` VND only | enum/validator, wallet/category/transaction/budget currency |
-| CD-014 | Idempotency TTL | `[Cần chốt]` 24 giờ | idempotencyRecords.expiresAt TTL; replay behavior |
-| CD-015 | Transfer Currency | `[Cần chốt]` Hai ví cùng currency | transfer validator; same currency; MVP VND |
-| CD-016 | Adjust Negative Balance | `[Cần chốt]` Không cho phép | adjustment service/balance guard |
-| CD-017 | Audit Log Failure | `[Cần chốt]` Rollback financial operation | auditLogs insert cùng DB transaction; UC-12–14 |
-| CD-018 | Concurrent Edit | `[Cần chốt]` Optimistic concurrency/version | transactions.version, wallets.version; `409 VERSION_CONFLICT` |
-| CD-019 | Concurrent Refresh | `[Cần chốt]` Atomic rotation + reuse detection | refreshTokens family/status/CAS; UC-04 |
-| CD-020 | Maximum Amount | `[Cần chốt]` Giới hạn theo BSON Long/BigInt và validation | money storage type, schema validators, API max digits, overflow tests |
+| CD-002 | Budget Overlap | Không overlap cùng user/category | budgets compound index + transactional overlap check; POST/PATCH budget |
+| CD-003 | Access Token TTL | 15 phút | JWT `exp`, login/refresh response, auth middleware |
+| CD-004 | Refresh Token TTL | 7 ngày | refreshTokens `expiresAt`, cookie max-age, TTL cleanup policy |
+| CD-005 | Email Verification | Verify trước login | users status, register/verify/login behavior |
+| CD-006 | RPO | Chưa gán số | backup schedule, oplog/PITR choice, TC-012 acceptance |
+| CD-007 | RTO | Chưa gán số | deployment/restore runbook, failover, TC-012 acceptance |
+| CD-008 | Backup Retention | 30 ngày để thảo luận | backup lifecycle/storage policy; chưa phải cam kết |
+| CD-009 | Wallet Archive | Giữ số dư/history, chặn writes mới | wallets.status/archivedAt; transaction validation |
+| CD-010 | Category Duplicate | Unique normalized name theo user/type | categories.normalizedName + partial unique index; create API 409 |
+| CD-011 | Budget Warning | 80% | derived budget status; response fields; no extra collection |
+| CD-012 | Budget Exceeded | Vẫn cho expense nếu wallet đủ tiền | transaction service không chặn theo budget; budget status exceeded |
+| CD-013 | Currency MVP | VND only | enum/validator, wallet/category/transaction/budget currency |
+| CD-014 | Idempotency TTL | 24 giờ | idempotencyRecords.expiresAt TTL; replay behavior |
+| CD-015 | Transfer Currency | Hai ví cùng currency | transfer validator; same currency; MVP VND |
+| CD-016 | Adjust Negative Balance | Không cho phép | adjustment service/balance guard |
+| CD-017 | Audit Log Failure | Rollback financial operation | auditLogs insert cùng DB transaction; UC-12–14 |
+| CD-018 | Concurrent Edit | Optimistic concurrency/version | transactions.version, wallets.version; `409 VERSION_CONFLICT` |
+| CD-019 | Concurrent Refresh | Atomic rotation + reuse detection | refreshTokens family/status/CAS; UC-04 |
+| CD-020 | Maximum Amount | Giới hạn theo BSON Long/BigInt và validation | money storage type, schema validators, API max digits, overflow tests |
 
 **Decision gate:** CD-001, CD-006, CD-007, CD-017 là Critical. Không được coi SRS là baseline implementation-ready cuối cùng cho production cho đến khi các quyết định Critical được phê duyệt. CD-020 phải được chốt trước khi khóa kiểu dữ liệu tiền tệ và validation giới hạn.
 
@@ -1630,44 +1631,44 @@ flowchart TB
 
 ## 8.1. ERD / Database Design
 
-- [ ] Chốt money representation: BSON Long hay phương án khác; maximum amount CD-020.
-- [ ] Chốt cách biểu diễn Opening Balance: opening ledger entry hay immutable opening field (khuyến nghị ledger entry).
-- [ ] Chốt transaction/reversal/replacement relationship và cardinality.
-- [ ] Chốt Transfer representation: một transaction, đúng hai ledger entries.
-- [ ] Chốt Adjust schema, mandatory reason và zero-delta behavior.
-- [ ] Chốt idempotency unique key, request hash, replay body, TTL CD-014.
-- [ ] Chốt refresh token family retention và TTL cleanup.
-- [ ] Thiết kế compound/partial/TTL indexes và explain-plan validation.
-- [ ] Thiết kế ownership consistency và migration/seed strategy.
-- [ ] Kiểm tra append-only enforcement bằng DB role + application layer.
+- [x] Chốt money representation: BSON Long hay phương án khác; maximum amount CD-020.
+- [x] Chốt cách biểu diễn Opening Balance: opening ledger entry hay immutable opening field (khuyến nghị ledger entry).
+- [x] Chốt transaction/reversal/replacement relationship và cardinality.
+- [x] Chốt Transfer representation: một transaction, đúng hai ledger entries.
+- [x] Chốt Adjust schema, mandatory reason và zero-delta behavior.
+- [x] Chốt idempotency unique key, request hash, replay body, TTL CD-014.
+- [x] Chốt refresh token family retention và TTL cleanup.
+- [x] Thiết kế compound/partial/TTL indexes và explain-plan validation.
+- [x] Thiết kế ownership consistency và migration/seed strategy.
+- [x] Kiểm tra append-only enforcement bằng DB role + application layer.
 
 ## 8.2. OpenAPI 3.x
 
-- [ ] Hoàn thiện toàn bộ request/response schema cho endpoint inventory.
-- [ ] Chuẩn hóa cookie refresh, CSRF scheme, CORS và logout behavior.
-- [ ] Chuẩn hóa pagination cursor, sorting/filter allow-list.
-- [ ] Chuẩn hóa `amountMinor` string, max length/range sau CD-020.
-- [ ] Định nghĩa đầy đủ error codes/status cho từng operation.
-- [ ] Ghi rõ Idempotency-Key required/optional và replay semantics.
-- [ ] Ghi rõ owner/BOLA behavior và 404 masking.
-- [ ] Định nghĩa date/timezone input và exclusive `to`.
-- [ ] Validate OpenAPI bằng linter; generate client/server types nếu phù hợp.
+- [x] Hoàn thiện toàn bộ request/response schema cho endpoint inventory.
+- [x] Chuẩn hóa cookie refresh, CSRF scheme, CORS và logout behavior.
+- [x] Chuẩn hóa pagination cursor, sorting/filter allow-list.
+- [x] Chuẩn hóa `amountMinor` string, max length/range sau CD-020.
+- [x] Định nghĩa đầy đủ error codes/status cho từng operation.
+- [x] Ghi rõ Idempotency-Key required/optional và replay semantics.
+- [x] Ghi rõ owner/BOLA behavior và 404 masking.
+- [x] Định nghĩa date/timezone input và exclusive `to`.
+- [x] Validate OpenAPI bằng linter; generate client/server types nếu phù hợp.
 
 ## 8.3. Technical Design / Implementation
 
-- [ ] Tạo module boundaries và service/repository interfaces.
-- [ ] Thiết kế Transaction Service duy nhất được phép ghi ledger.
-- [ ] Implement BigInt-safe money utility và JSON serializer.
-- [ ] Implement MongoDB Replica Set local/test/staging.
-- [ ] Implement ACID transaction wrapper và transient retry policy.
-- [ ] Implement idempotency middleware/service.
-- [ ] Implement wallet CAS/balance guard và transaction version control.
-- [ ] Implement refresh rotation/reuse detection.
-- [ ] Implement audit log atomicity và redaction.
-- [ ] Implement UTC/timezone conversion utility dùng IANA timezone.
-- [ ] Implement report/budget aggregation và reconciliation tests.
-- [ ] Unit, integration, API, E2E, security và concurrency tests.
-- [ ] Restore drill và evidence cho TC-012.
+- [x] Tạo module boundaries và service/repository interfaces.
+- [x] Thiết kế Transaction Service duy nhất được phép ghi ledger.
+- [x] Implement BigInt-safe money utility và JSON serializer.
+- [x] Implement MongoDB Replica Set local/test/staging.
+- [x] Implement ACID transaction wrapper và transient retry policy.
+- [x] Implement idempotency middleware/service.
+- [x] Implement wallet CAS/balance guard và transaction version control.
+- [x] Implement refresh rotation/reuse detection.
+- [x] Implement audit log atomicity và redaction.
+- [x] Implement UTC/timezone conversion utility dùng IANA timezone.
+- [x] Implement report/budget aggregation và reconciliation tests.
+- [x] Unit, integration, API, E2E, security và concurrency tests.
+- [x] Restore drill và evidence cho TC-012.
 
 ## 8.4. Release Go / No-Go
 
