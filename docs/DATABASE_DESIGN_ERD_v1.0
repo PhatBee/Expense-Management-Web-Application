@@ -1,0 +1,3262 @@
+# **DATABASE DESIGN & ERD v1.0**
+
+## **Personal Finance Management System (PFMS) – MVP / P0**
+
+Database Architecture
+
+MongoDB Replica Set
+
+MERN Stack
+
+Version 1.0
+
+| Thuộc tính         | Giá trị                                |
+| ------------------ | -------------------------------------- |
+| Tên dự án          | Personal Finance Management System     |
+| Tên tài liệu       | Database Design & ERD                  |
+| Phiên bản          | 1.0 – Draft for Technical Review       |
+| Database           | MongoDB                                |
+| ODM                | Mongoose / Node.js                     |
+| Kiến trúc          | Modular Monolith                       |
+| Transaction model  | MongoDB ACID Transactions              |
+| Data model         | Document-oriented + Append-only Ledger |
+| Phạm vi            | MVP – 8 module P0                      |
+| Tài liệu nguồn     | PLAN.MD v1.0, PRD v1.0, PFMS_SRS_v1.0  |
+| Tài liệu tiếp theo | OpenAPI 3.x & Technical Design         |
+
+# **0. Document Overview & Design Decisions**
+
+## **0.1. Mục tiêu tài liệu**
+
+Tài liệu này chuyển hóa SRS v1.0 thành đặc tả cơ sở dữ liệu có thể sử dụng trực tiếp cho:
+
+1. Thiết kế MongoDB collections và relationships.
+2. Xây dựng Mongoose schemas và MongoDB JSON Schema validators.
+3. Viết migration, seed và database indexes.
+4. Triển khai Transaction Service và Ledger Engine.
+5. Xây dựng cơ chế ACID transaction, optimistic concurrency và idempotency.
+6. Kiểm thử tính toàn vẹn tài chính và đối soát dữ liệu.
+7. Chuẩn bị contract cho OpenAPI 3.x.
+
+Nguyên tắc kiến trúc xuyên suốt:
+
+> Transaction và Ledger là Source of Truth. Ledger Entry đã ghi nhận không được sửa hoặc xóa vật lý. Mọi thay đổi số dư phải được biểu diễn bằng bút toán mới và được ghi nhận nguyên tử trong MongoDB transaction.
+
+## **0.2. Phạm vi collections**
+
+Thiết kế gồm 9 collections, trong đó 8 collections nghiệp vụ cốt lõi và 1 collection hỗ trợ.
+
+| STT | Collection           | Vai trò                                      | Loại dữ liệu                 |
+| --- | -------------------- | -------------------------------------------- | ---------------------------- |
+| 1   | `users`              | Tài khoản và cấu hình cá nhân                | Mutable                      |
+| 2   | `refreshTokens`      | Quản lý session, rotation và reuse detection | Mutable + lifecycle          |
+| 3   | `wallets`            | Quản lý ví và trạng thái ví                  | Mutable                      |
+| 4   | `categories`         | Danh mục thu/chi                             | Mutable                      |
+| 5   | `transactions`       | Giao dịch tài chính và quan hệ đảo/thay thế  | Mutable metadata + lifecycle |
+| 6   | `ledgerEntries`      | Bút toán thay đổi số dư                      | **Append-only**              |
+| 7   | `budgets`            | Ngân sách theo danh mục và kỳ                | Mutable                      |
+| 8   | `auditLogs`          | Lịch sử thao tác quan trọng                  | **Append-only**              |
+| 9   | `idempotencyRecords` | Chống thực thi request trùng                 | Lifecycle + TTL              |
+
+Không bổ sung collection dành cho OCR, AI, FX, Saving Goals hoặc Debt Management.
+
+## **0.3. Nguyên tắc thiết kế dữ liệu**
+
+| ID     | Quy tắc thiết kế                                                                                     | Truy vết             |
+| ------ | ---------------------------------------------------------------------------------------------------- | -------------------- |
+| DB-001 | Mọi collection nghiệp vụ phải có owner scope `userId`, ngoại trừ system category có `userId = null`. | INV-006, API-OWN-001 |
+| DB-002 | Tiền được lưu bằng BSON `Long`, không sử dụng BSON `Double`.                                         | INV-004, DATA-001    |
+| DB-003 | API serialize số tiền dưới dạng decimal string.                                                      | INV-005, DATA-003    |
+| DB-004 | Ledger Entry chỉ được insert, không update/delete.                                                   | INV-002, INV-010     |
+| DB-005 | Transaction và Ledger Entry phải được ghi cùng ACID transaction.                                     | INV-003              |
+| DB-006 | Mọi thay đổi số dư phải có Ledger Entry tương ứng.                                                   | INV-001              |
+| DB-007 | Mọi financial write phải có idempotency protection.                                                  | INV-007              |
+| DB-008 | Audit nghiệp vụ tài chính được ghi cùng transaction.                                                 | INV-009, CD-017      |
+| DB-009 | Mutable document sử dụng optimistic concurrency thông qua `version`.                                 | CD-018               |
+| DB-010 | Wallet sử dụng `balanceVersion` làm concurrency guard.                                               | TC-011               |
+| DB-011 | Không sử dụng TTL cho Ledger Entry và Audit Log.                                                     | INV-002, INV-009     |
+| DB-012 | Mọi quan hệ giữa các document phải được kiểm tra ownership ở application service.                    | API-OWN-001–005      |
+| DB-013 | Mọi timestamp hệ thống lưu BSON Date UTC.                                                            | INV-008              |
+| DB-014 | Opening Balance được ghi nhận bằng Ledger Entry riêng.                                               | INV-001, BR-007      |
+| DB-015 | Transfer là một Transaction liên kết chính xác hai Ledger Entries.                                   | BR-005, INV-003      |
+| DB-016 | Edit/Reverse sử dụng compensating entries, không sửa bút toán gốc.                                   | BR-009, BR-012       |
+
+# **1. Database Architecture & ERD**
+
+## **1.1. Physical / Logical ERD**
+
+Thiết kế sử dụng MongoDB Reference-based Document Model.
+
+Các collection được liên kết bằng BSON ObjectId thay vì embedding toàn bộ document.
+
+Lý do:
+
+- Ledger Entry có thể tăng liên tục theo thời gian.
+- Transaction có thể có nhiều Ledger Entries, đặc biệt là Transfer và Reverse.
+- Audit Log cần giữ lịch sử độc lập với vòng đời document nghiệp vụ.
+- Refresh Token có lifecycle riêng.
+- Dữ liệu phải truy vấn và phân trang độc lập.
+- Tránh document tăng kích thước không giới hạn.
+
+### **Mermaid ERD**
+
+USERSREFRESH_TOKENSWALLETSCATEGORIESTRANSACTIONSBUDGETSAUDIT_LOGSIDEMPOTENCY_RECORDSLEDGER_ENTRIESownsownsownscreatesownsgeneratesclaimsreceivespostsclassifiesscopesreversesreplacesaudited_byresult_ofrotates_to
+
+**Lưu ý về ERD:**
+
+- `transactions` là quan hệ self-reference để lưu lịch sử Reverse và Edit.
+- Một transaction Income/Expense thông thường có đúng một Ledger Entry.
+- Một transaction Transfer có đúng hai Ledger Entries.
+- Một transaction Reverse có số Ledger Entries bằng số Ledger Entries của transaction gốc.
+- Một wallet có nhiều Ledger Entries.
+- `categories.userId = null` đại diện system default category.
+- `idempotencyRecords.resourceId` là tham chiếu đa hình, tùy theo `resourceType`.
+
+## **1.2. Bản đồ quan hệ và cardinality**
+
+| Parent       | Child             | Cardinality | Foreign Reference         | Ownership              |
+| ------------ | ----------------- | ----------- | ------------------------- | ---------------------- |
+| User         | RefreshToken      | 1:N         | `userId`                  | User                   |
+| User         | Wallet            | 1:N         | `userId`                  | User                   |
+| User         | Category          | 1:N         | `userId`                  | User / System          |
+| User         | Transaction       | 1:N         | `userId`                  | User                   |
+| User         | Budget            | 1:N         | `userId`                  | User                   |
+| User         | AuditLog          | 1:N         | `userId`                  | User/System            |
+| User         | IdempotencyRecord | 1:N         | `userId`                  | User                   |
+| Transaction  | LedgerEntry       | 1:N         | `transactionId`           | Same owner             |
+| Wallet       | LedgerEntry       | 1:N         | `walletId`                | Same owner             |
+| Category     | Transaction       | 1:N         | `categoryId`              | Same owner hoặc system |
+| Category     | Budget            | 1:N         | `categoryId`              | Same owner             |
+| Transaction  | Transaction       | 1:0..1      | `reversalOfTransactionId` | Same owner             |
+| Transaction  | Transaction       | 1:0..1      | `replacesTransactionId`   | Same owner             |
+| RefreshToken | RefreshToken      | 1:0..1      | `replacedByTokenId`       | Same family            |
+
+## **1.3. Ownership rules**
+
+**DB-001: Ownership Enforcement**
+
+Mọi truy vấn tài nguyên cá nhân phải sử dụng owner scope.
+
+Ví dụ:
+
+```javascript
+const wallet = await Wallet.findOne({
+  _id: walletId,
+  userId: authenticatedUserId
+});
+```
+
+Không được sử dụng:
+
+```javascript
+const wallet = await Wallet.findById(walletId);
+```
+
+Đối với nested references:
+
+```javascript
+const wallet = await Wallet.findOne({
+  _id: walletId,
+  userId
+});
+
+const category = await Category.findOne({
+  _id: categoryId,
+  $or: [
+    { userId },
+    { userId: null, isDefault: true }
+  ]
+});
+```
+
+Các điều kiện bắt buộc:
+
+- Wallet phải thuộc user hiện tại.
+- Category phải thuộc user hiện tại hoặc là system default category hợp lệ.
+- Hai wallet trong Transfer phải thuộc cùng user.
+- Category phải đúng loại Income/Expense.
+- Transaction và Ledger Entry phải có cùng `userId`.
+- Ledger Entry và Wallet phải có cùng `userId`.
+- Admin không mặc định được phép đọc dữ liệu tài chính của user.
+
+Nếu tài nguyên không tồn tại hoặc không thuộc quyền sở hữu, trả `404 RESOURCE_NOT_FOUND`.
+
+Truy vết: `INV-006`, `API-OWN-001` đến `API-OWN-005`.
+
+# **2. Quyết định kiến trúc dữ liệu cho các điểm mở**
+
+## **2.1. CD-020 – Kiểu dữ liệu tiền tệ**
+
+[Cần chốt] CD-020
+
+### **So sánh phương án**
+
+| Tiêu chí            | BSON Long                   | Decimal128             | Decimal String                            |
+| ------------------- | --------------------------- | ---------------------- | ----------------------------------------- |
+| Integer minor units | Rất phù hợp                 | Hỗ trợ                 | Hỗ trợ                                    |
+| Exact arithmetic    | Có                          | Có                     | Cần thư viện                              |
+| Node.js BigInt      | Có thể chuyển đổi chính xác | Cần xử lý riêng        | Có                                        |
+| MongoDB aggregation | Hỗ trợ                      | Hỗ trợ                 | Hạn chế                                   |
+| Index/sort          | Tốt                         | Tốt                    | String ordering không tương đương numeric |
+| JSON serialization  | Cần serialize thủ công      | Cần serialize thủ công | Native                                    |
+| Validation          | Giới hạn signed 64-bit      | Phức tạp hơn           | Cần validate chuỗi                        |
+| Phù hợp MVP         | **Có**                      | Không cần thiết        | Phương án dự phòng                        |
+
+### **Quyết định thiết kế**
+
+
+
+Đề xuất mặc định
+
+&#x20;BSON `Long` cho toàn bộ trường tiền tệ.
+
+
+
+Các trường áp dụng:
+
+- `wallets.openingBalanceMinor` không được lưu trong mô hình được chọn.
+- `transactions.amountMinor`.
+- `ledgerEntries.amountMinor`.
+- `budgets.amountMinor`.
+
+Trong đó `openingBalanceMinor` được thay thế bằng Opening Balance Ledger Entry.
+
+**Giới hạn kỹ thuật:**
+
+\\[ -2^{63} \leq amountMinor \leq 2^{63}-1 \\]
+
+Tương đương miền signed 64-bit.
+
+Tuy nhiên, đây chỉ là giới hạn BSON Long, không phải maximum amount được sản phẩm phê duyệt.
+
+**CD-020 vẫn cần phê duyệt** maximum amount nghiệp vụ trước khi khóa API validation.
+
+### **Quy ước xử lý tiền**
+
+```javascript
+// API input
+const amountMinor = "1500000";
+
+// Safe conversion
+const amount = BigInt(amountMinor);
+
+// Không sử dụng:
+// Number(amountMinor)
+// parseFloat(amountMinor)
+// amount + 0.5
+```
+
+Chuyển sang BSON Long:
+
+```javascript
+import { Long } from "mongodb";
+
+function toBsonLong(decimalString) {
+  if (!/^-?\d+$/.test(decimalString)) {
+    throw new Error("INVALID_AMOUNT");
+  }
+
+  const value = BigInt(decimalString);
+
+  const MIN = -(1n << 63n);
+  const MAX = (1n << 63n) - 1n;
+
+  if (value < MIN || value > MAX) {
+    throw new Error("AMOUNT_OUT_OF_RANGE");
+  }
+
+  return Long.fromString(decimalString);
+}
+```
+
+Chuyển BSON Long về API:
+
+```javascript
+function serializeMoney(bsonLong) {
+  return bsonLong.toString();
+}
+```
+
+**DB-017:** Không được gọi `.toNumber()` trên BSON Long khi giá trị có thể vượt safe integer range của JavaScript.
+
+Truy vết: `INV-004`, `INV-005`, `DATA-001`–`DATA-003`, `R01`, `CD-020`.
+
+## **2.2. CD-013 – Currency**
+
+Mặc định: VND only
+
+`currency` được lưu dưới dạng string enum.
+
+```javascript
+currency: {
+  type: String,
+  enum: ["VND"],
+  required: true,
+  default: "VND"
+}
+```
+
+Không hỗ trợ chuyển đổi tiền tệ trong MVP.
+
+Mọi wallet, transaction và budget phải sử dụng cùng currency.
+
+`CD-013` và `CD-015` được áp dụng làm quy tắc dữ liệu mặc định, không mở rộng sang FX.
+
+## **2.3. Opening Balance**
+
+### **Quyết định: Opening Balance Ledger Entry**
+
+Không sử dụng đồng thời:
+
+- `wallets.openingBalanceMinor` làm nguồn số dư.
+- Opening Balance Ledger Entry làm nguồn số dư.
+
+Chỉ sử dụng Ledger Entry.
+
+Khi tạo wallet:
+
+1. Tạo Wallet.
+2. Tạo một Transaction loại `opening_balance`.
+3. Tạo Ledger Entry loại `opening_balance`.
+4. Ghi Audit Log nếu thuộc thao tác cần audit.
+5. Commit trong cùng MongoDB transaction.
+
+Để duy trì tính truy vết, thiết kế bổ sung `opening_balance` vào enum `transactions.type`.
+
+Đây là phần mở rộng kỹ thuật có chủ đích so với enum ban đầu của SRS.
+
+Ví dụ:
+
+```javascript
+{
+  type: "opening_balance",
+  status: "posted",
+  walletId: ObjectId("..."),
+  amountMinor: Long.fromString("5000000"),
+  currency: "VND"
+}
+```
+
+Ledger Entry:
+
+```javascript
+{
+  entryType: "opening_balance",
+  amountMinor: Long.fromString("5000000")
+}
+```
+
+Quy tắc:
+
+- Opening Balance chỉ được ghi nhận một lần khi tạo wallet.
+- Không cho phép sửa trực tiếp Opening Balance sau khi ghi nhận.
+- Nếu cần thay đổi, tạo Adjust Transaction.
+- Nếu Opening Balance bằng 0, không bắt buộc tạo bút toán zero-value; số dư ban đầu mặc định bằng 0.
+
+Truy vết: `INV-001`, `INV-002`, `INV-003`, `BR-007`.
+
+## **2.4. Transfer**
+
+### **Quyết định: 1 Transaction ↔ 2 Ledger Entries**
+
+Create TransferValidate Source WalletValidate Destination WalletValidate Ownership andCurrencyValidate Source BalanceCreate one Transfer TransactionCreate transfer_out LedgerEntryCreate transfer_in Ledger EntryACID Commit
+
+Ví dụ chuyển 500.000 VND từ Wallet A sang Wallet B:
+
+| Document       | entryType    | amountMinor |
+| -------------- | ------------ | ----------- |
+| Transaction    | transfer     | 500000      |
+| Ledger Entry 1 | transfer_out | -500000     |
+| Ledger Entry 2 | transfer_in  | +500000     |
+
+Các điều kiện:
+
+- Source Wallet khác Destination Wallet.
+- Cùng `userId`.
+- Cùng currency.
+- Cả hai wallet đang active.
+- Source đủ số dư.
+- Hai Ledger Entries được ghi cùng transaction DB.
+- Nếu bất kỳ insert/update nào thất bại, rollback toàn bộ.
+
+Transfer không được tính là Income hoặc Expense.
+
+Truy vết: `BR-005`, `INV-003`, `CD-001`, `CD-015`, `TC-003`, `TC-004`.
+
+## **2.5. Adjust**
+
+### **Quyết định: Adjust theo Delta**
+
+Adjust ghi nhận phần chênh lệch giữa số dư thực tế mong muốn và số dư hiện tại.
+
+\\[ \Delta = B\_{\text{actual}} - B\_{\text{current}} \\]
+
+Ví dụ:
+
+- Số dư hiện tại: 1.000.000 VND.
+- Số dư thực tế: 900.000 VND.
+- Delta: -100.000 VND.
+
+Ledger Entry:
+
+```javascript
+{
+  entryType: "adjustment",
+  amountMinor: Long.fromString("-100000")
+}
+```
+
+Quy tắc:
+
+| Điều kiện           | Kết quả                        |
+| ------------------- | ------------------------------ |
+| Delta lớn hơn 0     | Tăng số dư                     |
+| Delta nhỏ hơn 0     | Giảm số dư                     |
+| Delta bằng 0        | Reject, không tạo Ledger Entry |
+| Reason rỗng         | Reject                         |
+| Số dư sau Adjust âm | Reject                         |
+| Wallet archived     | Reject                         |
+
+`reason` là mandatory, giới hạn 10–500 ký tự theo thiết kế mặc định.
+
+Ví dụ:
+
+```javascript
+{
+  type: "adjust",
+  amountMinor: Long.fromString("100000"),
+  reason: "Điều chỉnh do ghi nhận thiếu tiền mặt"
+}
+```
+
+Lưu ý: `transactions.amountMinor` lưu độ lớn dương; dấu thực tế được xác định tại Ledger Entry.
+
+Truy vết: `BR-007`, `BR-010`, `INV-001`, `CD-016`.
+
+## **2.6. Edit Transaction – Compensating Reversal**
+
+### **Quyết định: Reverse + Replacement Transaction**
+
+Không cập nhật số tiền hoặc wallet của transaction đã posted theo cách làm thay đổi lịch sử Ledger.
+
+Khi người dùng chỉnh sửa giao dịch tài chính:
+
+1. Tạo Reversal Transaction.
+2. Tạo Ledger Entries đảo ngược toàn bộ Ledger Entries cũ.
+3. Tạo Replacement Transaction chứa dữ liệu mới.
+4. Tạo Ledger Entries mới.
+5. Cập nhật quan hệ giữa transaction gốc, reversal và replacement.
+6. Tạo Audit Log chứa before/after diff.
+7. Commit tất cả trong cùng ACID transaction.
+
+### **Sơ đồ Edit / Reverse**
+
+Existing Posted TransactionUser ActionValidate Expected VersionValidate Reverse EligibilityAppend Inverse Ledger EntriesCreate Reversal TransactionCreate ReplacementTransactionAppend Replacement LedgerEntriesLink Original and ReplacementWrite Audit LogAppend Inverse Ledger EntriesCreate Reversal TransactionMark Original ReversedAll Writes Successful?CommitAbort TransactionEditReverseYesNo
+
+### **Quan hệ liên kết**
+
+Bổ sung các trường:
+
+| Field                     | Collection    | Ý nghĩa                                       |
+| ------------------------- | ------------- | --------------------------------------------- |
+| `reversalOfTransactionId` | transactions  | Transaction hiện tại đảo transaction nào      |
+| `reversedByTransactionId` | transactions  | Transaction nào đã đảo transaction hiện tại   |
+| `replacesTransactionId`   | transactions  | Transaction hiện tại thay thế transaction nào |
+| `replacedByTransactionId` | transactions  | Transaction nào thay thế transaction hiện tại |
+| `reversesLedgerEntryId`   | ledgerEntries | Ledger Entry hiện tại đảo bút toán nào        |
+
+Ví dụ:
+
+**Trước khi Edit**
+
+**T1 – Expense**
+
+Transaction ID: T1
+
+- Amount: 100.000 VND
+- Wallet: A
+- Status: posted
+
+**L1 – Expense Ledger Entry**
+
+\- Wallet A: -100.000 VND
+
+**Sau khi Edit thành 150.000 VND**
+
+**T1 – Original**
+
+- Status: reversed
+- `reversedByTransactionId = T2`
+- `replacedByTransactionId = T3`
+
+**T2 – Reversal**
+
+- `reversalOfTransactionId = T1`
+- L2: +100.000 VND
+
+**T3 – Replacement**
+
+- `replacesTransactionId = T1`
+- Amount: 150.000 VND
+- L3: -150.000 VND
+
+**Net effect: -150.000 VND**
+
+### **Quy tắc chống Reverse lặp**
+
+Sử dụng đồng thời ba lớp:
+
+1. Optimistic concurrency với `transactions.version`.
+2. Conditional update `status = posted`.
+3. Unique partial index trên `reversalOfTransactionId`.
+
+Ví dụ:
+
+```javascript
+db.transactions.createIndex(
+  {
+    userId: 1,
+    reversalOfTransactionId: 1
+  },
+  {
+    unique: true,
+    partialFilterExpression: {
+      reversalOfTransactionId: { $type: "objectId" }
+    }
+  }
+);
+```
+
+Đối với Ledger:
+
+```javascript
+db.ledgerEntries.createIndex(
+  { reversesLedgerEntryId: 1 },
+  {
+    unique: true,
+    partialFilterExpression: {
+      reversesLedgerEntryId: { $type: "objectId" }
+    }
+  }
+);
+```
+
+Một Ledger Entry gốc chỉ được đảo một lần.
+
+**Transfer reversal:** Nếu transaction gốc có hai Ledger Entries, reversal phải tạo đủ hai Ledger Entries ngược dấu:
+
+| Original               | Reversal           |
+| ---------------------- | ------------------ |
+| transfer_out: -500.000 | reversal: +500.000 |
+| transfer_in: +500.000  | reversal: -500.000 |
+
+Không được chỉ đảo một phía.
+
+Truy vết: `INV-002`, `INV-003`, `BR-009`, `BR-010`, `BR-012`, `CD-017`, `CD-018`, `TC-007`, `TC-008`.
+
+# **3. Detailed Collection Schemas**
+
+## **3.1. Quy ước chung**
+
+| Kiểu logic    | BSON                               | JSON API       |
+| ------------- | ---------------------------------- | -------------- |
+| ID            | ObjectId                           | String         |
+| Money         | Long                               | Decimal string |
+| Timestamp     | Date                               | ISO-8601 UTC   |
+| Version       | Int32                              | Integer        |
+| Enum          | String                             | String         |
+| Boolean       | Bool                               | Boolean        |
+| Optional      | Field absent hoặc null theo schema | Null/omitted   |
+| Token hash    | String                             | Không expose   |
+| Embedded diff | Object                             | Object         |
+
+Quy tắc:
+
+- Không lưu `undefined` như một trạng thái nghiệp vụ.
+- Field nullable phải được khai báo rõ.
+- Không chấp nhận BSON Double cho money.
+- Tất cả ObjectId tham chiếu phải được kiểm tra ownership.
+- `createdAt` không được thay đổi sau khi insert.
+- Mutable document phải có `updatedAt`, `version`.
+
+## **3.2. Collection&#x20;**`users`
+
+**Mục đích:** Lưu thông tin tài khoản, trạng thái xác thực và cấu hình cá nhân.
+
+### **Schema**
+
+```javascript
+{
+  _id: ObjectId,
+
+  email: String,
+  passwordHash: String,
+  name: String,
+
+  role: String,
+  status: String,
+
+  emailVerifiedAt: Date | null,
+
+  defaultCurrency: String,
+  timezone: String,
+  locale: String,
+
+  version: Number,
+
+  createdAt: Date,
+  updatedAt: Date
+}
+```
+
+### **Field specification**
+
+| Field             | BSON      | Required | Default                | Mutable              |
+| ----------------- | --------- | -------- | ---------------------- | -------------------- |
+| `_id`             | ObjectId  | Yes      | Auto                   | No                   |
+| `email`           | String    | Yes      | —                      | Có, qua policy       |
+| `passwordHash`    | String    | Yes      | —                      | Có, qua Auth Service |
+| `name`            | String    | Yes      | —                      | Yes                  |
+| `role`            | String    | Yes      | `user`                 | Admin-only           |
+| `status`          | String    | Yes      | `pending_verification` | Auth Service         |
+| `emailVerifiedAt` | Date/Null | No       | null                   | Auth Service         |
+| `defaultCurrency` | String    | Yes      | `VND`                  | Yes                  |
+| `timezone`        | String    | Yes      | `Asia/Ho_Chi_Minh`     | Yes                  |
+| `locale`          | String    | Yes      | `vi-VN`                | Yes                  |
+| `version`         | Int32     | Yes      | 1                      | Increment only       |
+| `createdAt`       | Date      | Yes      | Now                    | No                   |
+| `updatedAt`       | Date      | Yes      | Now                    | Yes                  |
+
+### **Enum**
+
+```javascript
+const USER_ROLES = ["user", "admin"];
+
+const USER_STATUS = [
+  "pending_verification",
+  "active",
+  "disabled",
+  "locked"
+];
+```
+
+### **Validation**
+
+- Email được trim và lowercase trước khi lưu.
+- Email tối đa 254 ký tự.
+- Name: 2–100 ký tự.
+- Password hash: không lưu password gốc.
+- `defaultCurrency` chỉ chấp nhận VND.
+- `timezone` phải là IANA timezone hợp lệ.
+- `version >= 1`.
+
+Không index `passwordHash`.
+
+## **3.3. Collection&#x20;**`refreshTokens`
+
+**Mục đích:** Quản lý refresh session, token rotation và reuse detection.
+
+### **Schema**
+
+```javascript
+{
+  _id: ObjectId,
+
+  userId: ObjectId,
+
+  tokenHash: String,
+  familyId: ObjectId,
+
+  status: String,
+
+  replacedByTokenId: ObjectId | null,
+
+  expiresAt: Date,
+
+  rotatedAt: Date | null,
+  revokedAt: Date | null,
+
+  revokeReason: String | null,
+
+  userAgentHash: String | null,
+
+  createdAt: Date,
+  updatedAt: Date
+}
+```
+
+### **Field specification**
+
+| Field               | BSON          | Required | Immutable |
+| ------------------- | ------------- | -------- | --------- |
+| `_id`               | ObjectId      | Yes      | Yes       |
+| `userId`            | ObjectId      | Yes      | Yes       |
+| `tokenHash`         | String        | Yes      | Yes       |
+| `familyId`          | ObjectId      | Yes      | Yes       |
+| `status`            | String        | Yes      | No        |
+| `replacedByTokenId` | ObjectId/Null | No       | Set once  |
+| `expiresAt`         | Date          | Yes      | Yes       |
+| `rotatedAt`         | Date/Null     | No       | Set once  |
+| `revokedAt`         | Date/Null     | No       | Set once  |
+| `revokeReason`      | String/Null   | No       | Set once  |
+| `userAgentHash`     | String/Null   | No       | Yes       |
+| `createdAt`         | Date          | Yes      | Yes       |
+| `updatedAt`         | Date          | Yes      | No        |
+
+### **Enum**
+
+```javascript
+const REFRESH_TOKEN_STATUS = [
+  "active",
+  "rotated",
+  "revoked",
+  "expired"
+];
+```
+
+### **Refresh Token Family**
+
+Mỗi lần login tạo một `familyId`.
+
+Khi refresh thành công:
+
+- Token cũ chuyển sang `rotated`.
+- Token mới kế thừa `familyId`.
+- Token cũ tham chiếu `replacedByTokenId`.
+- Token mới có `expiresAt` theo policy.
+- Không phát hành hai successor active cho cùng token.
+
+### **TTL retention**
+
+[Cần chốt] CD-004 / CD-019
+
+SRS đề xuất Refresh Token TTL 7 ngày, nhưng giá trị này chưa được phê duyệt.
+
+**Quyết định DB:** Không sử dụng `expiresAt` làm TTL deletion trực tiếp.
+
+Thay vào đó bổ sung:
+
+```javascript
+purgeAt: Date | null
+```
+
+- Token active: `purgeAt = null`.
+- Token rotated/revoked/expired: chỉ thiết lập `purgeAt` khi hết thời gian cần giữ lịch sử reuse detection.
+- Token thuộc family đang còn hiệu lực không được xóa sớm.
+- Token rotated phải được giữ lại để phát hiện reuse.
+
+TTL index:
+
+```javascript
+db.refreshTokens.createIndex(
+  { purgeAt: 1 },
+  {
+    expireAfterSeconds: 0,
+    partialFilterExpression: {
+      purgeAt: { $type: "date" }
+    }
+  }
+);
+```
+
+**DB-018:** TTL chỉ phục vụ cleanup. Kiểm tra expiry và reuse detection luôn phải thực hiện trong Auth Service, không phụ thuộc TTL monitor.
+
+Truy vết: `CD-003`, `CD-004`, `CD-019`, `AUTH-014`–`AUTH-018`, `R04`.
+
+## **3.4. Collection&#x20;**`wallets`
+
+**Mục đích:** Quản lý ví tiền mặt, ngân hàng và ví điện tử.
+
+### **Schema**
+
+```javascript
+{
+  _id: ObjectId,
+
+  userId: ObjectId,
+
+  name: String,
+  type: String,
+  currency: String,
+
+  status: String,
+
+  balanceVersion: Number,
+  version: Number,
+
+  createdAt: Date,
+  updatedAt: Date,
+
+  archivedAt: Date | null
+}
+```
+
+### **Field specification**
+
+| Field            | BSON      | Required | Default            |
+| ---------------- | --------- | -------- | ------------------ |
+| `_id`            | ObjectId  | Yes      | Auto               |
+| `userId`         | ObjectId  | Yes      | Authenticated user |
+| `name`           | String    | Yes      | —                  |
+| `type`           | String    | Yes      | —                  |
+| `currency`       | String    | Yes      | VND                |
+| `status`         | String    | Yes      | active             |
+| `balanceVersion` | Int32     | Yes      | 0                  |
+| `version`        | Int32     | Yes      | 1                  |
+| `createdAt`      | Date      | Yes      | Now                |
+| `updatedAt`      | Date      | Yes      | Now                |
+| `archivedAt`     | Date/Null | No       | null               |
+
+### **Enum**
+
+```javascript
+const WALLET_TYPES = [
+  "cash",
+  "bank",
+  "e_wallet"
+];
+
+const WALLET_STATUS = [
+  "active",
+  "archived"
+];
+```
+
+### **Quyết định quan trọng**
+
+Không lưu `currentBalance` như nguồn dữ liệu tài chính chính thức.
+
+Không lưu `openingBalanceMinor` trong Wallet.
+
+Số dư được tính từ Ledger:
+
+\\[ Balance(W)=\sum\_{e \in Ledger(W)}e.amountMinor \\]
+
+`balanceVersion` chỉ dùng làm concurrency guard, không chứa số dư.
+
+Khi archive:
+
+- Giữ nguyên Ledger.
+- Giữ nguyên lịch sử.
+- Không cho phép ghi transaction mới vào wallet.
+- Không physical delete.
+
+Truy vết: `INV-001`, `INV-002`, `BR-006`, `BR-007`, `CD-009`, `CD-018`.
+
+## **3.5. Collection&#x20;**`categories`
+
+**Mục đích:** Quản lý danh mục Income và Expense.
+
+### **Schema**
+
+```javascript
+{
+  _id: ObjectId,
+
+  userId: ObjectId | null,
+
+  name: String,
+  normalizedName: String,
+
+  type: String,
+
+  icon: String | null,
+
+  isDefault: Boolean,
+  status: String,
+
+  version: Number,
+
+  createdAt: Date,
+  updatedAt: Date,
+
+  archivedAt: Date | null
+}
+```
+
+### **Field specification**
+
+| Field            | BSON          | Required | Default        |
+| ---------------- | ------------- | -------- | -------------- |
+| `_id`            | ObjectId      | Yes      | Auto           |
+| `userId`         | ObjectId/Null | Yes      | User hoặc null |
+| `name`           | String        | Yes      | —              |
+| `normalizedName` | String        | Yes      | Generated      |
+| `type`           | String        | Yes      | —              |
+| `icon`           | String/Null   | No       | null           |
+| `isDefault`      | Bool          | Yes      | false          |
+| `status`         | String        | Yes      | active         |
+| `version`        | Int32         | Yes      | 1              |
+| `createdAt`      | Date          | Yes      | Now            |
+| `updatedAt`      | Date          | Yes      | Now            |
+| `archivedAt`     | Date/Null     | No       | null           |
+
+### **Enum**
+
+```javascript
+const CATEGORY_TYPES = [
+  "income",
+  "expense"
+];
+
+const CATEGORY_STATUS = [
+  "active",
+  "archived"
+];
+```
+
+### **Normalization**
+
+Ví dụ:
+
+```javascript
+function normalizeCategoryName(name) {
+  return name
+    .normalize("NFC")
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, " ");
+}
+```
+
+Không tự động loại bỏ dấu tiếng Việt nếu chưa có policy sản phẩm.
+
+Ví dụ:
+
+- `Ăn uống` → `ăn uống`
+- `ăn   uống` → `ăn uống`
+
+Không cho phép category trùng `normalizedName` trong cùng user và type.
+
+System category được seed bằng ID ổn định, không phụ thuộc `userId`.
+
+Truy vết: `BR-006`, `BR-009`, `CD-010`.
+
+## **3.6. Collection&#x20;**`transactions`
+
+**Mục đích:** Lưu thông tin nghiệp vụ giao dịch tài chính.
+
+### **Schema**
+
+```javascript
+{
+  _id: ObjectId,
+
+  userId: ObjectId,
+
+  type: String,
+  status: String,
+
+  walletId: ObjectId | null,
+
+  sourceWalletId: ObjectId | null,
+  destinationWalletId: ObjectId | null,
+
+  categoryId: ObjectId | null,
+
+  amountMinor: Long,
+  currency: String,
+
+  occurredAt: Date,
+
+  description: String,
+  note: String | null,
+  reason: String | null,
+
+  reversalOfTransactionId: ObjectId | null,
+  reversedByTransactionId: ObjectId | null,
+
+  replacesTransactionId: ObjectId | null,
+  replacedByTransactionId: ObjectId | null,
+
+  version: Number,
+
+  createdAt: Date,
+  updatedAt: Date,
+
+  reversedAt: Date | null
+}
+```
+
+### **Enum**
+
+```javascript
+const TRANSACTION_TYPES = [
+  "opening_balance",
+  "income",
+  "expense",
+  "transfer",
+  "adjust",
+  "reverse"
+];
+
+const TRANSACTION_STATUS = [
+  "posted",
+  "reversed"
+];
+```
+
+`opening_balance` là enum bổ sung để hỗ trợ Opening Balance Ledger Entry có đầy đủ liên kết Transaction.
+
+### **Quy tắc theo loại transaction**
+
+| Type            | walletId             | sourceWalletId | destinationWalletId | categoryId | reason   |
+| --------------- | -------------------- | -------------- | ------------------- | ---------- | -------- |
+| opening_balance | Required             | Null           | Null                | Null       | Optional |
+| income          | Required             | Null           | Null                | Required   | Null     |
+| expense         | Required             | Null           | Null                | Required   | Null     |
+| transfer        | Null                 | Required       | Required            | Null       | Null     |
+| adjust          | Required             | Null           | Null                | Null       | Required |
+| reverse         | Theo transaction gốc | Theo gốc       | Theo gốc            | Theo gốc   | Optional |
+
+### **Validation**
+
+| Field         | Rule                                   |
+| ------------- | -------------------------------------- |
+| `amountMinor` | BSON Long, magnitude lớn hơn 0         |
+| `currency`    | VND                                    |
+| `occurredAt`  | Date hợp lệ                            |
+| `description` | 1–200 ký tự                            |
+| `note`        | Null hoặc tối đa 1.000 ký tự           |
+| `reason`      | Mandatory đối với Adjust, 10–500 ký tự |
+| `version`     | Int32, tối thiểu 1                     |
+
+Transaction không được physical delete.
+
+Metadata được phép cập nhật theo optimistic concurrency; financial effects phải tuân thủ compensating reversal.
+
+### **Lưu ý về Reverse**
+
+`type = reverse` không được dùng để thay thế transaction gốc.
+
+Transaction Reverse là một document riêng, có liên kết tới original transaction.
+
+Truy vết: `INV-001`–`INV-003`, `BR-002`–`BR-012`, `CD-018`.
+
+## **3.7. Collection&#x20;**`ledgerEntries`
+
+Append-only – Critical Collection
+
+**Mục đích:** Ghi nhận biến động số dư của từng wallet.
+
+### **Schema**
+
+```javascript
+{
+  _id: ObjectId,
+
+  userId: ObjectId,
+
+  transactionId: ObjectId,
+  walletId: ObjectId,
+
+  entryType: String,
+
+  amountMinor: Long,
+  currency: String,
+
+  occurredAt: Date,
+
+  reversesLedgerEntryId: ObjectId | null,
+
+  createdAt: Date
+}
+```
+
+### **Enum**
+
+```javascript
+const LEDGER_ENTRY_TYPES = [
+  "opening_balance",
+  "income",
+  "expense",
+  "transfer_out",
+  "transfer_in",
+  "adjustment",
+  "reversal"
+];
+```
+
+### **Field specification**
+
+| Field                   | BSON          | Required | Immutable |
+| ----------------------- | ------------- | -------- | --------- |
+| `_id`                   | ObjectId      | Yes      | Yes       |
+| `userId`                | ObjectId      | Yes      | Yes       |
+| `transactionId`         | ObjectId      | Yes      | Yes       |
+| `walletId`              | ObjectId      | Yes      | Yes       |
+| `entryType`             | String        | Yes      | Yes       |
+| `amountMinor`           | Long          | Yes      | Yes       |
+| `currency`              | String        | Yes      | Yes       |
+| `occurredAt`            | Date          | Yes      | Yes       |
+| `reversesLedgerEntryId` | ObjectId/Null | No       | Yes       |
+| `createdAt`             | Date          | Yes      | Yes       |
+
+### **Quy tắc dấu**
+
+| Entry Type      | Sign          | Business Meaning |
+| --------------- | ------------- | ---------------- |
+| opening_balance | + hoặc -      | Số dư ban đầu    |
+| income          | +             | Tiền vào         |
+| expense         | -             | Tiền ra          |
+| transfer_out    | -             | Tiền chuyển đi   |
+| transfer_in     | +             | Tiền nhận về     |
+| adjustment      | + hoặc -      | Điều chỉnh số dư |
+| reversal        | Ngược dấu gốc | Hoàn tác         |
+
+Zero-value Ledger Entry không được tạo.
+
+### **LED-001 đến LED-008**
+
+Các mã dưới đây là mã quy tắc triển khai chi tiết được chuẩn hóa từ các bất biến SRS.
+
+| ID      | Quy tắc                                                                                          |
+| ------- | ------------------------------------------------------------------------------------------------ |
+| LED-001 | Ledger Entry là append-only, không update/delete vật lý.                                         |
+| LED-002 | Mọi Ledger Entry phải tham chiếu Transaction tồn tại.                                            |
+| LED-003 | `userId` của Transaction, Wallet và Ledger Entry phải giống nhau.                                |
+| LED-004 | `amountMinor` phải là BSON Long, khác 0 và đúng dấu theo `entryType`.                            |
+| LED-005 | Transfer phải tạo đúng hai Ledger Entries đối ứng, cùng currency.                                |
+| LED-006 | Reversal Entry phải đảo dấu chính xác Ledger Entry gốc và liên kết bằng `reversesLedgerEntryId`. |
+| LED-007 | Một Ledger Entry gốc không được đảo nhiều lần.                                                   |
+| LED-008 | Ledger Entry và Transaction phải được ghi nhận trong cùng ACID transaction.                      |
+
+Truy vết: `INV-001`–`INV-004`, `INV-010`, `BR-003`–`BR-012`.
+
+## **3.8. Collection&#x20;**`budgets`
+
+**Mục đích:** Quản lý ngân sách theo danh mục và kỳ.
+
+### **Schema**
+
+```javascript
+{
+  _id: ObjectId,
+
+  userId: ObjectId,
+  categoryId: ObjectId,
+
+  amountMinor: Long,
+  currency: String,
+
+  period: String,
+
+  startDate: Date,
+  endDate: Date,
+
+  status: String,
+
+  version: Number,
+
+  createdAt: Date,
+  updatedAt: Date
+}
+```
+
+### **Enum**
+
+```javascript
+const BUDGET_PERIODS = [
+  "monthly",
+  "custom"
+];
+
+const BUDGET_STATUS = [
+  "active",
+  "archived"
+];
+```
+
+### **Field specification**
+
+| Field         | BSON     | Required | Default        |
+| ------------- | -------- | -------- | -------------- |
+| `_id`         | ObjectId | Yes      | Auto           |
+| `userId`      | ObjectId | Yes      | Auth user      |
+| `categoryId`  | ObjectId | Yes      | —              |
+| `amountMinor` | Long     | Yes      | —              |
+| `currency`    | String   | Yes      | VND            |
+| `period`      | String   | Yes      | monthly/custom |
+| `startDate`   | Date     | Yes      | —              |
+| `endDate`     | Date     | Yes      | —              |
+| `status`      | String   | Yes      | active         |
+| `version`     | Int32    | Yes      | 1              |
+| `createdAt`   | Date     | Yes      | Now            |
+| `updatedAt`   | Date     | Yes      | Now            |
+
+### **Business validation**
+
+- Budget amount lớn hơn 0.
+- Category phải là expense category.
+- Category phải thuộc user hoặc system default hợp lệ.
+- `startDate < endDate`.
+- `endDate` là exclusive boundary.
+- Không cho phép budget overlap cùng user/category theo mặc định CD-002.
+
+Không lưu `spentMinor` như Source of Truth.
+
+Budget usage được tính từ các Expense Transaction hợp lệ và loại trừ các giao dịch đã reversed.
+
+Trạng thái cảnh báo 80% và vượt ngân sách là giá trị tính toán, không cần collection riêng.
+
+Truy vết: `BR-008`, `CD-002`, `CD-011`, `CD-012`.
+
+## **3.9. Collection&#x20;**`auditLogs`
+
+Append-only
+
+### **Schema**
+
+```javascript
+{
+  _id: ObjectId,
+
+  userId: ObjectId,
+  actorId: ObjectId,
+
+  actorRole: String,
+
+  action: String,
+
+  resourceType: String,
+  resourceId: ObjectId,
+
+  correlationId: String,
+
+  before: Object | null,
+  after: Object | null,
+
+  metadata: Object | null,
+
+  createdAt: Date
+}
+```
+
+### **Enum**
+
+```javascript
+const ACTOR_ROLES = [
+  "user",
+  "admin",
+  "system"
+];
+```
+
+### **Action examples**
+
+```javascript
+const AUDIT_ACTIONS = [
+  "USER_REGISTERED",
+  "USER_UPDATED",
+  "WALLET_CREATED",
+  "WALLET_ARCHIVED",
+  "CATEGORY_CREATED",
+  "CATEGORY_UPDATED",
+  "TRANSACTION_CREATED",
+  "TRANSACTION_ADJUSTED",
+  "TRANSACTION_REVERSED",
+  "TRANSACTION_EDITED",
+  "BUDGET_CREATED",
+  "BUDGET_UPDATED"
+];
+```
+
+### **Security rules**
+
+Không ghi:
+
+- Password.
+- Password hash trong before/after.
+- Raw refresh token.
+- OTP.
+- Cookie.
+- Authorization header.
+- Secret hoặc credential.
+- Thông tin nhạy cảm không cần thiết.
+
+Audit Log của financial write phải được insert trong cùng MongoDB transaction.
+
+Nếu audit insert thất bại, financial operation rollback.
+
+Không sử dụng TTL cho Audit Logs.
+
+Truy vết: `INV-009`, `BR-010`, `CD-017`, `R11`.
+
+## **3.10. Collection&#x20;**`idempotencyRecords`
+
+**Mục đích:** Chống thực hiện trùng financial request khi client retry hoặc request timeout.
+
+### **Schema**
+
+```javascript
+{
+  _id: ObjectId,
+
+  userId: ObjectId,
+
+  operation: String,
+
+  keyHash: String,
+  requestHash: String,
+
+  status: String,
+
+  resourceType: String | null,
+  resourceId: ObjectId | null,
+
+  responseStatus: Number | null,
+  responseBody: Object | null,
+
+  expiresAt: Date,
+
+  createdAt: Date,
+  updatedAt: Date
+}
+```
+
+### **Field specification**
+
+| Field            | BSON          | Required | Ý nghĩa                |
+| ---------------- | ------------- | -------- | ---------------------- |
+| `_id`            | ObjectId      | Yes      | Primary key            |
+| `userId`         | ObjectId      | Yes      | Owner                  |
+| `operation`      | String        | Yes      | Tên nghiệp vụ          |
+| `keyHash`        | String        | Yes      | Hash Idempotency-Key   |
+| `requestHash`    | String        | Yes      | Hash canonical request |
+| `status`         | String        | Yes      | processing/completed   |
+| `resourceType`   | String/Null   | No       | Loại tài nguyên        |
+| `resourceId`     | ObjectId/Null | No       | ID tài nguyên          |
+| `responseStatus` | Int32/Null    | No       | HTTP status            |
+| `responseBody`   | Object/Null   | No       | Replay response        |
+| `expiresAt`      | Date          | Yes      | Thời điểm hết hiệu lực |
+| `createdAt`      | Date          | Yes      | Thời điểm tạo          |
+| `updatedAt`      | Date          | Yes      | Thời điểm cập nhật     |
+
+### **Enum**
+
+```javascript
+const IDEMPOTENCY_STATUS = [
+  "processing",
+  "completed"
+];
+```
+
+### **Key hashing**
+
+Không lưu raw Idempotency-Key.
+
+```javascript
+import crypto from "node:crypto";
+
+function hashIdempotencyKey(key, secret) {
+  return crypto
+    .createHmac("sha256", secret)
+    .update(key)
+    .digest("hex");
+}
+```
+
+### **Request hashing**
+
+Request phải được canonicalize trước khi hash.
+
+```javascript
+function createRequestHash(canonicalPayload) {
+  return crypto
+    .createHash("sha256")
+    .update(JSON.stringify(canonicalPayload))
+    .digest("hex");
+}
+```
+
+Canonicalization phải bảo đảm:
+
+- Field order ổn định.
+- Date format thống nhất.
+- ObjectId chuẩn hóa.
+- Amount biểu diễn decimal string.
+- Không đưa transient HTTP headers vào payload hash.
+
+### **Replay rules**
+
+| Trường hợp                              | Kết quả                                                  |
+| --------------------------------------- | -------------------------------------------------------- |
+| Cùng key + cùng requestHash + completed | Trả response đã lưu                                      |
+| Cùng key + requestHash khác             | 409 `IDEMPOTENCY_KEY_REUSED`                             |
+| Key mới                                 | Claim và thực thi                                        |
+| Request đang processing                 | Không tạo nghiệp vụ thứ hai; xử lý conflict/retry        |
+| Transaction thất bại                    | Rollback claim cùng nghiệp vụ                            |
+| Record hết TTL                          | Cho phép cleanup; business unique constraints vẫn bảo vệ |
+
+**CD-014:** TTL mặc định 24 giờ, vẫn cần phê duyệt chính thức.
+
+Lưu ý: Idempotency Record không được xem là cơ chế duy nhất ngăn duplicate lâu dài. Unique business references và state transition constraints vẫn bắt buộc.
+
+Truy vết: `INV-007`, `CD-014`, `R06`, `TC-006`.
+
+# **4. MongoDB JSON Schema Validators**
+
+## **4.1. Nguyên tắc validator**
+
+MongoDB `$jsonSchema` được sử dụng để kiểm soát:
+
+- BSON type.
+- Required fields.
+- Enum.
+- String length.
+- Numeric boundaries.
+- Nested object structure.
+- Nullable fields.
+
+Các validation liên collection như ownership, Transfer có đủ hai Ledger Entries, Reverse đúng dấu và Budget overlap phải thực hiện ở application service trong MongoDB transaction.
+
+MongoDB JSON Schema không tự đảm bảo các điều kiện tham chiếu chéo giữa nhiều collections.
+
+## **4.2. Validator – Users**
+
+```javascript
+db.createCollection("users", {
+  validator: {
+    $jsonSchema: {
+      bsonType: "object",
+      required: [
+        "email",
+        "passwordHash",
+        "name",
+        "role",
+        "status",
+        "defaultCurrency",
+        "timezone",
+        "locale",
+        "version",
+        "createdAt",
+        "updatedAt"
+      ],
+      properties: {
+        email: {
+          bsonType: "string",
+          minLength: 3,
+          maxLength: 254
+        },
+        passwordHash: {
+          bsonType: "string",
+          minLength: 20,
+          maxLength: 255
+        },
+        name: {
+          bsonType: "string",
+          minLength: 2,
+          maxLength: 100
+        },
+        role: {
+          enum: ["user", "admin"]
+        },
+        status: {
+          enum: [
+            "pending_verification",
+            "active",
+            "disabled",
+            "locked"
+          ]
+        },
+        emailVerifiedAt: {
+          bsonType: ["date", "null"]
+        },
+        defaultCurrency: {
+          enum: ["VND"]
+        },
+        timezone: {
+          bsonType: "string",
+          minLength: 1,
+          maxLength: 100
+        },
+        locale: {
+          bsonType: "string",
+          maxLength: 20
+        },
+        version: {
+          bsonType: "int",
+          minimum: 1
+        },
+        createdAt: {
+          bsonType: "date"
+        },
+        updatedAt: {
+          bsonType: "date"
+        }
+      }
+    }
+  },
+  validationLevel: "strict",
+  validationAction: "error"
+});
+```
+
+## **4.3. Validator – Wallets**
+
+```javascript
+db.createCollection("wallets", {
+  validator: {
+    $jsonSchema: {
+      bsonType: "object",
+      required: [
+        "userId",
+        "name",
+        "type",
+        "currency",
+        "status",
+        "balanceVersion",
+        "version",
+        "createdAt",
+        "updatedAt"
+      ],
+      properties: {
+        userId: {
+          bsonType: "objectId"
+        },
+        name: {
+          bsonType: "string",
+          minLength: 1,
+          maxLength: 100
+        },
+        type: {
+          enum: ["cash", "bank", "e_wallet"]
+        },
+        currency: {
+          enum: ["VND"]
+        },
+        status: {
+          enum: ["active", "archived"]
+        },
+        balanceVersion: {
+          bsonType: "int",
+          minimum: 0
+        },
+        version: {
+          bsonType: "int",
+          minimum: 1
+        },
+        archivedAt: {
+          bsonType: ["date", "null"]
+        },
+        createdAt: {
+          bsonType: "date"
+        },
+        updatedAt: {
+          bsonType: "date"
+        }
+      }
+    }
+  },
+  validationLevel: "strict",
+  validationAction: "error"
+});
+```
+
+## **4.4. Validator – Transactions**
+
+```javascript
+db.createCollection("transactions", {
+  validator: {
+    $jsonSchema: {
+      bsonType: "object",
+      required: [
+        "userId",
+        "type",
+        "status",
+        "amountMinor",
+        "currency",
+        "occurredAt",
+        "description",
+        "version",
+        "createdAt",
+        "updatedAt"
+      ],
+      properties: {
+        userId: {
+          bsonType: "objectId"
+        },
+        type: {
+          enum: [
+            "opening_balance",
+            "income",
+            "expense",
+            "transfer",
+            "adjust",
+            "reverse"
+          ]
+        },
+        status: {
+          enum: ["posted", "reversed"]
+        },
+        walletId: {
+          bsonType: ["objectId", "null"]
+        },
+        sourceWalletId: {
+          bsonType: ["objectId", "null"]
+        },
+        destinationWalletId: {
+          bsonType: ["objectId", "null"]
+        },
+        categoryId: {
+          bsonType: ["objectId", "null"]
+        },
+        amountMinor: {
+          bsonType: "long",
+          minimum: NumberLong("1")
+        },
+        currency: {
+          enum: ["VND"]
+        },
+        occurredAt: {
+          bsonType: "date"
+        },
+        description: {
+          bsonType: "string",
+          minLength: 1,
+          maxLength: 200
+        },
+        note: {
+          bsonType: ["string", "null"],
+          maxLength: 1000
+        },
+        reason: {
+          bsonType: ["string", "null"],
+          maxLength: 500
+        },
+        reversalOfTransactionId: {
+          bsonType: ["objectId", "null"]
+        },
+        reversedByTransactionId: {
+          bsonType: ["objectId", "null"]
+        },
+        replacesTransactionId: {
+          bsonType: ["objectId", "null"]
+        },
+        replacedByTransactionId: {
+          bsonType: ["objectId", "null"]
+        },
+        version: {
+          bsonType: "int",
+          minimum: 1
+        },
+        reversedAt: {
+          bsonType: ["date", "null"]
+        },
+        createdAt: {
+          bsonType: "date"
+        },
+        updatedAt: {
+          bsonType: "date"
+        }
+      }
+    }
+  },
+  validationLevel: "strict",
+  validationAction: "error"
+});
+```
+
+`NumberLong()` trong ví dụ là shell BSON helper, không phải JavaScript `Number`.
+
+Điều kiện theo từng `type` phải được kiểm tra thêm trong service validator. Ví dụ Transfer bắt buộc có source/destination khác nhau.
+
+## **4.5. Validator – Ledger Entries**
+
+```javascript
+db.createCollection("ledgerEntries", {
+  validator: {
+    $jsonSchema: {
+      bsonType: "object",
+      required: [
+        "userId",
+        "transactionId",
+        "walletId",
+        "entryType",
+        "amountMinor",
+        "currency",
+        "occurredAt",
+        "createdAt"
+      ],
+      properties: {
+        userId: {
+          bsonType: "objectId"
+        },
+        transactionId: {
+          bsonType: "objectId"
+        },
+        walletId: {
+          bsonType: "objectId"
+        },
+        entryType: {
+          enum: [
+            "opening_balance",
+            "income",
+            "expense",
+            "transfer_out",
+            "transfer_in",
+            "adjustment",
+            "reversal"
+          ]
+        },
+        amountMinor: {
+          bsonType: "long",
+          minimum: NumberLong("-9223372036854775808"),
+          maximum: NumberLong("9223372036854775807")
+        },
+        currency: {
+          enum: ["VND"]
+        },
+        occurredAt: {
+          bsonType: "date"
+        },
+        reversesLedgerEntryId: {
+          bsonType: ["objectId", "null"]
+        },
+        createdAt: {
+          bsonType: "date"
+        }
+      }
+    }
+  },
+  validationLevel: "strict",
+  validationAction: "error"
+});
+```
+
+MongoDB JSON Schema không hỗ trợ biểu thức kiểm tra `amountMinor != 0` một cách trực tiếp trong mọi trường hợp. Vì vậy, điều kiện này phải được kiểm tra tại domain validation trước khi insert.
+
+## **4.6. Validator – Budgets**
+
+```javascript
+db.createCollection("budgets", {
+  validator: {
+    $jsonSchema: {
+      bsonType: "object",
+      required: [
+        "userId",
+        "categoryId",
+        "amountMinor",
+        "currency",
+        "period",
+        "startDate",
+        "endDate",
+        "status",
+        "version",
+        "createdAt",
+        "updatedAt"
+      ],
+      properties: {
+        userId: {
+          bsonType: "objectId"
+        },
+        categoryId: {
+          bsonType: "objectId"
+        },
+        amountMinor: {
+          bsonType: "long",
+          minimum: NumberLong("1")
+        },
+        currency: {
+          enum: ["VND"]
+        },
+        period: {
+          enum: ["monthly", "custom"]
+        },
+        startDate: {
+          bsonType: "date"
+        },
+        endDate: {
+          bsonType: "date"
+        },
+        status: {
+          enum: ["active", "archived"]
+        },
+        version: {
+          bsonType: "int",
+          minimum: 1
+        },
+        createdAt: {
+          bsonType: "date"
+        },
+        updatedAt: {
+          bsonType: "date"
+        }
+      }
+    }
+  },
+  validationLevel: "strict",
+  validationAction: "error"
+});
+```
+
+Điều kiện `startDate < endDate` phải được kiểm tra trong service.
+
+## **4.7. Validator – Audit Logs**
+
+```javascript
+db.createCollection("auditLogs", {
+  validator: {
+    $jsonSchema: {
+      bsonType: "object",
+      required: [
+        "userId",
+        "actorId",
+        "actorRole",
+        "action",
+        "resourceType",
+        "resourceId",
+        "correlationId",
+        "createdAt"
+      ],
+      properties: {
+        userId: {
+          bsonType: "objectId"
+        },
+        actorId: {
+          bsonType: "objectId"
+        },
+        actorRole: {
+          enum: ["user", "admin", "system"]
+        },
+        action: {
+          bsonType: "string",
+          minLength: 1,
+          maxLength: 100
+        },
+        resourceType: {
+          bsonType: "string",
+          minLength: 1,
+          maxLength: 50
+        },
+        resourceId: {
+          bsonType: "objectId"
+        },
+        correlationId: {
+          bsonType: "string",
+          minLength: 1,
+          maxLength: 128
+        },
+        before: {
+          bsonType: ["object", "null"]
+        },
+        after: {
+          bsonType: ["object", "null"]
+        },
+        metadata: {
+          bsonType: ["object", "null"]
+        },
+        createdAt: {
+          bsonType: "date"
+        }
+      }
+    }
+  },
+  validationLevel: "strict",
+  validationAction: "error"
+});
+```
+
+## **4.8. Validator – Idempotency Records**
+
+```javascript
+db.createCollection("idempotencyRecords", {
+  validator: {
+    $jsonSchema: {
+      bsonType: "object",
+      required: [
+        "userId",
+        "operation",
+        "keyHash",
+        "requestHash",
+        "status",
+        "expiresAt",
+        "createdAt",
+        "updatedAt"
+      ],
+      properties: {
+        userId: {
+          bsonType: "objectId"
+        },
+        operation: {
+          bsonType: "string",
+          minLength: 1,
+          maxLength: 100
+        },
+        keyHash: {
+          bsonType: "string",
+          minLength: 64,
+          maxLength: 64
+        },
+        requestHash: {
+          bsonType: "string",
+          minLength: 64,
+          maxLength: 64
+        },
+        status: {
+          enum: ["processing", "completed"]
+        },
+        resourceType: {
+          bsonType: ["string", "null"]
+        },
+        resourceId: {
+          bsonType: ["objectId", "null"]
+        },
+        responseStatus: {
+          bsonType: ["int", "null"]
+        },
+        responseBody: {
+          bsonType: ["object", "null"]
+        },
+        expiresAt: {
+          bsonType: "date"
+        },
+        createdAt: {
+          bsonType: "date"
+        },
+        updatedAt: {
+          bsonType: "date"
+        }
+      }
+    }
+  },
+  validationLevel: "strict",
+  validationAction: "error"
+});
+```
+
+## **4.9. Mongoose implementation conventions**
+
+Mongoose schema không thay thế MongoDB validator. Cần triển khai cả hai tầng.
+
+Ví dụ schema tiền:
+
+```javascript
+import mongoose from "mongoose";
+
+const { Schema } = mongoose;
+
+const transactionSchema = new Schema(
+  {
+    userId: {
+      type: Schema.Types.ObjectId,
+      required: true,
+      immutable: true,
+      index: true
+    },
+
+    type: {
+      type: String,
+      enum: [
+        "opening_balance",
+        "income",
+        "expense",
+        "transfer",
+        "adjust",
+        "reverse"
+      ],
+      required: true
+    },
+
+    amountMinor: {
+      type: Schema.Types.BigInt,
+      required: true,
+      validate: {
+        validator: (value) =>
+          typeof value === "bigint" && value > 0n,
+        message: "amountMinor must be positive"
+      }
+    },
+
+    currency: {
+      type: String,
+      enum: ["VND"],
+      default: "VND",
+      required: true
+    },
+
+    version: {
+      type: Number,
+      default: 1,
+      min: 1
+    }
+  },
+  {
+    timestamps: true,
+    versionKey: false
+  }
+);
+```
+
+**Quan trọng:** `Schema.Types.BigInt` là kiểu Mongoose logic; cần kiểm chứng serialization BSON Long của đúng phiên bản Mongoose và MongoDB driver sử dụng trong dự án. Không được giả định rằng mọi phiên bản Mongoose tự động lưu đúng BSON Long nếu chưa integration test.
+
+Đối với Ledger:
+
+```javascript
+const ledgerEntrySchema = new Schema(
+  {
+    userId: {
+      type: Schema.Types.ObjectId,
+      required: true,
+      immutable: true
+    },
+
+    transactionId: {
+      type: Schema.Types.ObjectId,
+      required: true,
+      immutable: true
+    },
+
+    walletId: {
+      type: Schema.Types.ObjectId,
+      required: true,
+      immutable: true
+    },
+
+    entryType: {
+      type: String,
+      enum: [
+        "opening_balance",
+        "income",
+        "expense",
+        "transfer_out",
+        "transfer_in",
+        "adjustment",
+        "reversal"
+      ],
+      required: true,
+      immutable: true
+    },
+
+    amountMinor: {
+      type: Schema.Types.BigInt,
+      required: true,
+      immutable: true
+    }
+  },
+  {
+    timestamps: {
+      createdAt: true,
+      updatedAt: false
+    },
+    versionKey: false
+  }
+);
+```
+
+Mongoose `immutable: true` chỉ là lớp bảo vệ application/ODM, không thay thế DB permissions.
+
+# **5. Ledger Accounting & Reconciliation**
+
+## **5.1. Công thức số dư**
+
+Với wallet \\(W\\):
+
+\\[ Balance(W)=OpeningBalance(W)+ \sum\_{i=1}^{n}LedgerEntry_i.amountMinor \\]
+
+Trong thiết kế này, Opening Balance cũng nằm trong Ledger nên công thức triển khai thực tế là:
+
+\\[ \boxed{ Balance(W)= \sum\_{e \in LedgerEntries(W)}e.amountMinor } \\]
+
+Ví dụ:
+
+| Entry           | Amount        |
+| --------------- | ------------- |
+| Opening Balance | +5.000.000    |
+| Income          | +2.000.000    |
+| Expense         | -500.000      |
+| Transfer Out    | -1.000.000    |
+| Transfer In     | +300.000      |
+| Adjust          | -100.000      |
+| **Balance**     | **5.700.000** |
+
+## **5.2. Đối soát Ledger và Transaction**
+
+Mỗi transaction phải thỏa mãn các điều kiện:
+
+| Transaction Type | Số Ledger Entries   | Điều kiện                |
+| ---------------- | ------------------- | ------------------------ |
+| opening_balance  | 1 nếu amount khác 0 | Một wallet               |
+| income           | 1                   | Positive                 |
+| expense          | 1                   | Negative                 |
+| transfer         | 2                   | Tổng hai entries bằng 0  |
+| adjust           | 1                   | Signed delta             |
+| reverse          | Bằng số entries gốc | Ngược dấu từng entry gốc |
+
+Đối với Transfer:
+
+\\[ E\_{out}+E\_{in}=0 \\]
+
+Đối với Reverse:
+
+\\[ E\_{original}+E\_{reversal}=0 \\]
+
+Đối với Edit:
+
+\\[ E\_{old}+E\_{reversal}+E\_{replacement} = E\_{replacement} \\]
+
+## **5.3. Reconciliation procedure**
+
+**DB-019: Ledger Reconciliation**
+
+Quy trình đối soát:
+
+1. Lấy danh sách active/archived wallets.
+2. Tính tổng Ledger Entries theo từng wallet.
+3. Kiểm tra số lượng entries theo transaction type.
+4. Kiểm tra Transfer có đủ hai phía.
+5. Kiểm tra Reversal có đủ inverse entries.
+6. Kiểm tra duplicate reversal.
+7. Kiểm tra owner consistency.
+8. Phát hiện các transaction posted nhưng thiếu Ledger Entries.
+9. Phát hiện Ledger Entries tham chiếu transaction không hợp lệ.
+10. Ghi nhận reconciliation result và phát cảnh báo khi phát hiện sai lệch.
+
+### **Aggregation tính số dư**
+
+```javascript
+db.ledgerEntries.aggregate([
+  {
+    $match: {
+      userId: ObjectId("USER_ID"),
+      walletId: ObjectId("WALLET_ID")
+    }
+  },
+  {
+    $group: {
+      _id: "$walletId",
+      balanceMinor: {
+        $sum: "$amountMinor"
+      },
+      entryCount: {
+        $sum: 1
+      }
+    }
+  }
+]);
+```
+
+Aggregation sử dụng BSON Long và phải giữ nguyên kiểu số nguyên.
+
+### **Reconciliation alert**
+
+| Tình huống                  | Severity | Hành động               |
+| --------------------------- | -------- | ----------------------- |
+| Transfer thiếu một entry    | Critical | Alert + investigation   |
+| Reverse thiếu entry         | Critical | Alert + investigation   |
+| Duplicate reversal          | Critical | Reject/incident         |
+| Owner mismatch              | Critical | Security alert          |
+| Ledger amount sai dấu       | Critical | Data integrity incident |
+| Transaction không có ledger | Critical | Alert                   |
+| Balance âm trái policy      | High     | Alert                   |
+| Aggregation thất bại        | High     | Retry + monitoring      |
+
+Không tự động sửa hoặc xóa Ledger Entry khi reconciliation phát hiện sai lệch.
+
+Nếu cần khắc phục, phải tạo nghiệp vụ compensating transaction được audit.
+
+# **6. Index Strategy & Query Optimization**
+
+## **6.1. Nguyên tắc xây dựng index**
+
+Index được thiết kế dựa trên truy vấn thực tế của 18 Use Cases.
+
+Các nguyên tắc:
+
+- Luôn đặt `userId` ở đầu compound index đối với truy vấn dữ liệu người dùng.
+- Sắp xếp các field theo Equality → Sort → Range khi phù hợp với query pattern.
+- Sử dụng Partial Index cho unique constraints có điều kiện.
+- Sử dụng TTL chỉ cho dữ liệu có vòng đời hết hạn.
+- Không tạo index tràn lan trên mọi field.
+- Index phải được kiểm chứng bằng `explain("executionStats")`.
+
+## **6.2. Unique Indexes**
+
+| Collection         | Index                                     | Unique  | Mục đích                          |
+| ------------------ | ----------------------------------------- | ------- | --------------------------------- |
+| users              | `{email: 1}`                              | Yes     | Email duy nhất                    |
+| refreshTokens      | `{tokenHash: 1}`                          | Yes     | Token hash duy nhất               |
+| wallets            | `{userId: 1, _id: 1}`                     | Yes     | Owner-scoped wallet lookup        |
+| categories         | `{userId: 1, type: 1, normalizedName: 1}` | Partial | Chống category trùng              |
+| transactions       | `{userId: 1, reversalOfTransactionId: 1}` | Partial | Một reversal cho original         |
+| ledgerEntries      | `{reversesLedgerEntryId: 1}`              | Partial | Một reversal cho một ledger entry |
+| idempotencyRecords | `{userId: 1, operation: 1, keyHash: 1}`   | Yes     | Chống duplicate request           |
+
+Ví dụ:
+
+```javascript
+db.users.createIndex(
+  { email: 1 },
+  {
+    unique: true,
+    name: "uq_users_email"
+  }
+);
+```
+
+```javascript
+db.categories.createIndex(
+  {
+    userId: 1,
+    type: 1,
+    normalizedName: 1
+  },
+  {
+    unique: true,
+    partialFilterExpression: {
+      userId: { $type: "objectId" }
+    },
+    name: "uq_categories_owner_type_name"
+  }
+);
+```
+
+```javascript
+db.transactions.createIndex(
+  {
+    userId: 1,
+    reversalOfTransactionId: 1
+  },
+  {
+    unique: true,
+    partialFilterExpression: {
+      reversalOfTransactionId: { $type: "objectId" }
+    },
+    name: "uq_transaction_reversal"
+  }
+);
+```
+
+System default categories cần unique identity riêng bằng seed ID cố định hoặc index phù hợp với `userId: null`.
+
+## **6.3. Compound Indexes**
+
+| Collection         | Index                                              | Query                  |
+| ------------------ | -------------------------------------------------- | ---------------------- |
+| refreshTokens      | `{userId:1, familyId:1, status:1}`                 | Refresh family         |
+| wallets            | `{userId:1, status:1, createdAt:-1}`               | Wallet list            |
+| categories         | `{userId:1, type:1, status:1, name:1}`             | Category list          |
+| transactions       | `{userId:1, occurredAt:-1, _id:-1}`                | Transaction pagination |
+| transactions       | `{userId:1, type:1, occurredAt:-1}`                | Filter by type         |
+| transactions       | `{userId:1, walletId:1, occurredAt:-1}`            | Wallet history         |
+| transactions       | `{userId:1, categoryId:1, occurredAt:-1}`          | Category reports       |
+| ledgerEntries      | `{userId:1, walletId:1, occurredAt:1, _id:1}`      | Wallet ledger history  |
+| ledgerEntries      | `{userId:1, transactionId:1}`                      | Transaction entries    |
+| budgets            | `{userId:1, categoryId:1, startDate:1, endDate:1}` | Budget period          |
+| auditLogs          | `{userId:1, createdAt:-1}`                         | Audit history          |
+| auditLogs          | `{resourceType:1, resourceId:1, createdAt:-1}`     | Resource audit         |
+| idempotencyRecords | `{userId:1, operation:1, keyHash:1}`               | Idempotency claim      |
+
+## **6.4. TTL Indexes**
+
+| Collection         | Field       | TTL       | Ghi chú                            |
+| ------------------ | ----------- | --------- | ---------------------------------- |
+| idempotencyRecords | `expiresAt` | 0 seconds | `[Cần chốt]` CD-014                |
+| refreshTokens      | `purgeAt`   | 0 seconds | Chỉ xóa khi đủ điều kiện retention |
+
+Không tạo TTL index cho:
+
+- `ledgerEntries`.
+- `transactions`.
+- `auditLogs`.
+- `wallets`.
+- `categories`.
+- `budgets`.
+
+TTL deletion là cơ chế cleanup bất đồng bộ, không phải chính sách expiry tức thời.
+
+### **Idempotency TTL**
+
+```javascript
+db.idempotencyRecords.createIndex(
+  { expiresAt: 1 },
+  {
+    expireAfterSeconds: 0,
+    name: "ttl_idempotency_expires_at"
+  }
+);
+```
+
+Default:
+
+```javascript
+const IDEMPOTENCY_TTL_MS =
+  24 * 60 * 60 * 1000;
+```
+
+Đây là đề xuất chưa được phê duyệt chính thức.
+
+## **6.5. Index Mapping theo Use Case**
+
+| UC    | Use Case            | Collections                             | Index chính                                                 |
+| ----- | ------------------- | --------------------------------------- | ----------------------------------------------------------- |
+| UC-04 | Refresh Session     | refreshTokens                           | tokenHash unique; userId + familyId + status                |
+| UC-07 | Manage Wallet       | wallets, ledgerEntries                  | userId + status + createdAt; userId + walletId + occurredAt |
+| UC-10 | Create Expense      | wallets, transactions, ledgerEntries    | wallet owner lookup; balance CAS; transaction owner/time    |
+| UC-11 | Transfer            | wallets, transactions, ledgerEntries    | wallet owner lookup; transactionId + walletId               |
+| UC-13 | Edit Transaction    | transactions, ledgerEntries             | userId + \_id; reversal unique                              |
+| UC-14 | Reverse Transaction | transactions, ledgerEntries             | reversal unique; reversesLedgerEntryId unique               |
+| UC-15 | Search Transactions | transactions                            | userId + occurredAt + \_id                                  |
+| UC-18 | Reports             | transactions, ledgerEntries, categories | userId + categoryId + occurredAt                            |
+
+## **6.6. Query Patterns**
+
+### **UC-04 – Refresh Token**
+
+```javascript
+db.refreshTokens.findOne({
+  tokenHash: hashedToken,
+  status: "active"
+});
+```
+
+Unique index:
+
+```javascript
+{ tokenHash: 1 }
+```
+
+### **UC-07 – Wallet List**
+
+```javascript
+db.wallets.find({
+  userId,
+  status: "active"
+}).sort({
+  createdAt: -1
+});
+```
+
+Index:
+
+```javascript
+{
+  userId: 1,
+  status: 1,
+  createdAt: -1
+}
+```
+
+### **UC-10 – Create Expense**
+
+Wallet phải được truy vấn theo owner:
+
+```javascript
+db.wallets.findOne({
+  _id: walletId,
+  userId,
+  status: "active"
+});
+```
+
+Balance guard sử dụng conditional update:
+
+```javascript
+db.wallets.updateOne(
+  {
+    _id: walletId,
+    userId,
+    status: "active",
+    balanceVersion: expectedBalanceVersion
+  },
+  {
+    $inc: {
+      balanceVersion: 1
+    },
+    $set: {
+      updatedAt: new Date()
+    }
+  },
+  {
+    session
+  }
+);
+```
+
+### **UC-15 – Transaction Search**
+
+```javascript
+db.transactions.find({
+  userId,
+  status: "posted",
+  occurredAt: {
+    $gte: fromUtc,
+    $lt: toUtc
+  }
+}).sort({
+  occurredAt: -1,
+  _id: -1
+}).limit(20);
+```
+
+### **UC-18 – Category Report**
+
+```javascript
+db.transactions.aggregate([
+  {
+    $match: {
+      userId,
+      type: "expense",
+      status: "posted",
+      occurredAt: {
+        $gte: fromUtc,
+        $lt: toUtc
+      }
+    }
+  },
+  {
+    $group: {
+      _id: "$categoryId",
+      totalMinor: {
+        $sum: "$amountMinor"
+      },
+      count: {
+        $sum: 1
+      }
+    }
+  }
+]);
+```
+
+Không đưa Transfer vào báo cáo Expense.
+
+Không tính transaction đã reversed.
+
+## **6.7. Explain Plan Verification**
+
+Kiểm tra bằng:
+
+```javascript
+db.transactions.find({
+  userId: ObjectId("USER_ID"),
+  status: "posted",
+  occurredAt: {
+    $gte: ISODate("2026-12-01T00:00:00Z"),
+    $lt: ISODate("2027-01-01T00:00:00Z")
+  }
+}).sort({
+  occurredAt: -1,
+  _id: -1
+}).limit(20).explain("executionStats");
+```
+
+### **Tiêu chí kiểm tra**
+
+| Metric                | Kỳ vọng                                             |
+| --------------------- | --------------------------------------------------- |
+| `winningPlan`         | Sử dụng index phù hợp                               |
+| `COLLSCAN`            | Không xuất hiện ở query trọng yếu khi index phù hợp |
+| `totalDocsExamined`   | Hợp lý so với số document trả về                    |
+| `totalKeysExamined`   | Không tăng bất thường                               |
+| `nReturned`           | Khớp kết quả thực tế                                |
+| Sort stage            | Không phát sinh blocking sort ngoài dự kiến         |
+| `executionTimeMillis` | Theo dõi baseline thực nghiệm                       |
+
+Không đặt ngưỡng benchmark giả định khi chưa có dataset và môi trường kiểm thử thực tế.
+
+# **7. Concurrency, Atomicity & Security Controls**
+
+## **7.1. MongoDB ACID Transactions**
+
+MongoDB phải chạy Replica Set để hỗ trợ multi-document transaction.
+
+Các nghiệp vụ sau bắt buộc sử dụng transaction:
+
+| Operation                          | Collections tham gia                                                |
+| ---------------------------------- | ------------------------------------------------------------------- |
+| Create Income                      | transactions, ledgerEntries, idempotencyRecords, auditLogs          |
+| Create Expense                     | wallets, transactions, ledgerEntries, idempotencyRecords, auditLogs |
+| Transfer                           | wallets, transactions, ledgerEntries, idempotencyRecords, auditLogs |
+| Adjust                             | wallets, transactions, ledgerEntries, idempotencyRecords, auditLogs |
+| Reverse                            | transactions, ledgerEntries, auditLogs, idempotencyRecords          |
+| Edit                               | transactions, ledgerEntries, auditLogs, idempotencyRecords          |
+| Create Wallet with Opening Balance | wallets, transactions, ledgerEntries                                |
+| Refresh Rotation                   | refreshTokens                                                       |
+
+### **Transaction template**
+
+```javascript
+const session = await mongoose.startSession();
+
+try {
+  await session.withTransaction(async () => {
+    // 1. Claim idempotency
+    // 2. Validate owner-scoped resources
+    // 3. CAS wallet / transaction
+    // 4. Insert transaction
+    // 5. Insert ledger entries
+    // 6. Insert audit log
+    // 7. Store replay response
+  });
+} catch (error) {
+  throw error;
+} finally {
+  await session.endSession();
+}
+```
+
+Lưu ý:
+
+- Không gửi response HTTP trước commit.
+- Không gọi email provider hoặc external API bên trong transaction callback.
+- Không thực hiện các side effect không idempotent trong callback có thể được retry.
+- Transaction callback phải an toàn khi MongoDB driver retry theo cơ chế hỗ trợ.
+- Các bước tính số dư phải sử dụng exact integer arithmetic.
+
+Truy vết: `INV-003`, `INV-009`, `R05`.
+
+## **7.2. Optimistic Concurrency – Version**
+
+Áp dụng cho:
+
+- Users.
+- Wallets.
+- Categories.
+- Transactions.
+- Budgets.
+
+Update:
+
+```javascript
+const result = await Wallet.updateOne(
+  {
+    _id: walletId,
+    userId,
+    version: expectedVersion
+  },
+  {
+    $set: {
+      name: newName
+    },
+    $inc: {
+      version: 1
+    }
+  },
+  {
+    session
+  }
+);
+
+if (result.matchedCount !== 1) {
+  throw new Error("VERSION_CONFLICT");
+}
+```
+
+Không update chỉ bằng `_id`.
+
+## **7.3. Wallet CAS**
+
+`balanceVersion` là concurrency guard riêng cho biến động số dư.
+
+Quy trình:
+
+1. Load wallet theo owner.
+2. Đọc `balanceVersion`.
+3. Tính balance từ Ledger Entries trong transaction.
+4. Validate balance sau nghiệp vụ.
+5. CAS tăng `balanceVersion`.
+6. Insert Transaction.
+7. Insert Ledger Entries.
+8. Commit.
+
+Nếu CAS thất bại:
+
+- Abort transaction.
+- Retry có giới hạn.
+- Load lại trạng thái mới.
+- Tính lại số dư.
+- Nếu không đủ tiền, trả `409 INSUFFICIENT_FUNDS`.
+
+**Không được chỉ đọc số dư rồi ghi Ledger mà không có concurrency guard.**
+
+### **Transfer lock ordering**
+
+Để hạn chế write conflict:
+
+```javascript
+const walletIds = [
+  sourceWalletId,
+  destinationWalletId
+].sort((a, b) =>
+  a.toString().localeCompare(b.toString())
+);
+```
+
+CAS theo thứ tự ObjectId ổn định.
+
+Sau đó mới tạo Ledger Entries theo đúng business direction:
+
+- Source: âm.
+- Destination: dương.
+
+Truy vết: `CD-001`, `CD-018`, `TC-011`.
+
+## **7.4. Idempotency Claim / Replay**
+
+Quy trình:
+
+Receive Financial RequestValidate Idempotency-KeyHash Key and RequestAtomic ClaimExisting Record?Execute Business OperationRequest Hash Match?409 Key ReusedCompleted?Replay Saved ResponseConflict / Retry PolicyStore ResponseCommitNoYesNoYesYesNo
+
+Unique constraint:
+
+```javascript
+{
+  userId: 1,
+  operation: 1,
+  keyHash: 1
+}
+```
+
+Claim và financial writes phải nằm trong cùng transaction để không để lại record `processing` vô thời hạn khi transaction bị abort.
+
+Khi phát sinh duplicate key:
+
+- Đọc record theo owner và operation.
+- So sánh requestHash.
+- Nếu payload giống nhau và completed: replay.
+- Nếu khác: trả 409.
+
+## **7.5. Least-Privilege Database Roles**
+
+### **Role matrix**
+
+| Role          | Read | Insert | Update | Delete                |
+| ------------- | ---- | ------ | ------ | --------------------- |
+| App User      | Có   | Có     | Có     | Không                 |
+| Ledger Writer | Có   | Có     | Không  | Không                 |
+| Audit Writer  | Có   | Có     | Không  | Không                 |
+| Reporting     | Có   | Không  | Không  | Không                 |
+| Migration     | Có   | Có     | Có     | Theo migration policy |
+| Backup        | Có   | Không  | Không  | Không                 |
+
+Đối với `ledgerEntries` và `auditLogs`:
+
+- Application runtime không được cấp quyền update.
+- Application runtime không được cấp quyền delete.
+- Chỉ cho phép insert/find.
+- Migration role được tách biệt khỏi runtime role.
+- Không dùng quyền database admin trong ứng dụng.
+
+MongoDB collection-level permissions cần được cấu hình theo deployment thực tế. Nếu dùng chung application credential cho toàn bộ collections thì không thể đảm bảo quyền insert-only riêng cho Ledger và Audit.
+
+Vì vậy, kiến trúc production nên tách credential hoặc database service identity cho các thao tác đặc quyền.
+
+**DB-020:** Bảo vệ append-only phải có cả application guard và database privilege enforcement.
+
+Truy vết: `INV-002`, `INV-010`, `R03`, `R11`.
+
+# **8. Impact Matrix – CD-001 đến CD-020**
+
+Bảng này xác định tác động của từng quyết định mở lên Database Layer, không mặc định rằng các phương án đề xuất đã được phê duyệt.
+
+| CD     | Nội dung                | Thiết kế DB áp dụng                                  | Trạng thái                  |
+| ------ | ----------------------- | ---------------------------------------------------- | --------------------------- |
+| CD-001 | Negative Balance        | Balance guard + wallet CAS; mặc định reject số dư âm | [Cần chốt]                  |
+| CD-002 | Budget Overlap          | Transactional overlap check theo user/category       | Mặc định không overlap      |
+| CD-003 | Access Token TTL        | JWT expiry; không lưu access token trong DB          | Mặc định 15 phút            |
+| CD-004 | Refresh Token TTL       | `expiresAt`, `purgeAt`, family retention             | [Cần chốt]                  |
+| CD-005 | Email Verification      | `users.status`, `emailVerifiedAt`                    | Mặc định verify trước login |
+| CD-006 | RPO                     | Backup/PITR policy ngoài schema nghiệp vụ            | [Cần chốt]                  |
+| CD-007 | RTO                     | Restore/failover runbook                             | [Cần chốt]                  |
+| CD-008 | Backup Retention        | Backup lifecycle policy                              | [Cần chốt]                  |
+| CD-009 | Wallet Archive          | `status`, `archivedAt`; giữ Ledger                   | Mặc định áp dụng            |
+| CD-010 | Category Duplicate      | Partial unique normalized name index                 | Mặc định áp dụng            |
+| CD-011 | Budget Warning          | Tính trạng thái từ usage ratio                       | Mặc định 80%                |
+| CD-012 | Budget Exceeded         | Không chặn Expense chỉ vì vượt Budget                | Mặc định áp dụng            |
+| CD-013 | Currency MVP            | Enum `VND` trên các collection liên quan             | Mặc định áp dụng            |
+| CD-014 | Idempotency TTL         | `expiresAt` TTL index                                | [Cần chốt]                  |
+| CD-015 | Transfer Currency       | Validate hai ví cùng currency                        | Mặc định áp dụng            |
+| CD-016 | Adjust Negative Balance | Validate balance sau Adjust                          | Mặc định reject             |
+| CD-017 | Audit Log Failure       | Audit insert cùng ACID transaction                   | Mặc định rollback           |
+| CD-018 | Concurrent Edit         | `version`, CAS và unique constraints                 | Mặc định áp dụng            |
+| CD-019 | Concurrent Refresh      | Atomic rotation, family tracking, reuse detection    | Mặc định áp dụng            |
+| CD-020 | Maximum Amount          | BSON Long + BigInt + API string validation           | [Cần chốt]                  |
+
+## **8.1. Các quyết định cần phê duyệt trước Implementation Freeze**
+
+Critical Decision Gate
+
+| Quyết định | Nội dung cần xác nhận                | Hậu quả nếu chưa chốt                     |
+| ---------- | ------------------------------------ | ----------------------------------------- |
+| CD-001     | Cho phép wallet âm hay không         | Ảnh hưởng transaction validation          |
+| CD-006     | RPO cụ thể                           | Không thể hoàn thiện backup acceptance    |
+| CD-007     | RTO cụ thể                           | Không thể hoàn thiện recovery acceptance  |
+| CD-017     | Chính sách khi Audit insert thất bại | Ảnh hưởng ACID workflow                   |
+| CD-020     | Maximum amount nghiệp vụ             | Chưa khóa API validation và giới hạn tiền |
+
+Đối với CD-017, thiết kế đã chọn phương án an toàn mặc định: Audit failure làm rollback financial operation.
+
+## **8.2. Các đề xuất cấu hình cần phê duyệt**
+
+| Tham số                 | Giá trị đề xuất                                              | Trạng thái      |
+| ----------------------- | ------------------------------------------------------------ | --------------- |
+| Access Token TTL        | 15 phút                                                      | [Cần chốt]      |
+| Refresh Token TTL       | 7 ngày                                                       | [Cần chốt]      |
+| Idempotency TTL         | 24 giờ                                                       | [Cần chốt]      |
+| Backup retention        | 30 ngày                                                      | [Cần chốt]      |
+| Currency                | VND                                                          | Mặc định CD-013 |
+| Negative balance        | Reject                                                       | [Cần chốt]      |
+| Adjust negative balance | Reject                                                       | Mặc định CD-016 |
+| Budget warning          | 80%                                                          | Mặc định CD-011 |
+| Budget overlap          | Không cho overlap                                            | Mặc định CD-002 |
+| Maximum amount          | Signed 64-bit storage range, thêm business cap sau phê duyệt | [Cần chốt]      |
+
+# **9. Migration Strategy & Database Seeding**
+
+## **9.1. Migration Architecture**
+
+Đề xuất tổ chức migration theo version.
+
+```plaintext
+backend/
+└── src/
+    └── database/
+        ├── config/
+        │   └── mongodb.js
+        │
+        ├── migrations/
+        │   ├── 001_create_users.js
+        │   ├── 002_create_refresh_tokens.js
+        │   ├── 003_create_wallets.js
+        │   ├── 004_create_categories.js
+        │   ├── 005_create_transactions.js
+        │   ├── 006_create_ledger_entries.js
+        │   ├── 007_create_budgets.js
+        │   ├── 008_create_audit_logs.js
+        │   ├── 009_create_idempotency_records.js
+        │   ├── 010_create_indexes.js
+        │   └── 011_apply_validators.js
+        │
+        ├── seeds/
+        │   ├── default-categories.seed.js
+        │   └── seed-runner.js
+        │
+        ├── validators/
+        │   ├── user.validator.js
+        │   ├── wallet.validator.js
+        │   ├── transaction.validator.js
+        │   └── ledger.validator.js
+        │
+        └── scripts/
+            ├── verify-indexes.js
+            ├── reconcile-ledger.js
+            └── verify-database.js
+```
+
+Migration cần:
+
+- Có version rõ ràng.
+- Có khả năng phát hiện migration đã chạy.
+- Không thực hiện destructive changes mặc định.
+- Có log migration.
+- Có môi trường kiểm thử riêng.
+- Có backup trước migration có nguy cơ thay đổi dữ liệu.
+
+`schema_migrations` không bắt buộc là collection nghiệp vụ; có thể quản lý migration metadata bằng cơ chế của migration runner.
+
+## **9.2. Migration execution order**
+
+| Step | Migration | Nội dung                     |
+| ---- | --------- | ---------------------------- |
+| 1    | 001       | Tạo users                    |
+| 2    | 002       | Tạo refreshTokens            |
+| 3    | 003       | Tạo wallets                  |
+| 4    | 004       | Tạo categories               |
+| 5    | 005       | Tạo transactions             |
+| 6    | 006       | Tạo ledgerEntries            |
+| 7    | 007       | Tạo budgets                  |
+| 8    | 008       | Tạo auditLogs                |
+| 9    | 009       | Tạo idempotencyRecords       |
+| 10   | 010       | Tạo indexes                  |
+| 11   | 011       | Apply JSON Schema validators |
+
+Tạo collections trước, indexes sau, validators trước khi bắt đầu nhận dữ liệu production.
+
+## **9.3. Default Categories Seeding**
+
+Seed categories phải idempotent.
+
+Nguyên tắc:
+
+- Dùng ObjectId cố định hoặc stable seed identifier.
+- Không insert trùng khi chạy lại.
+- Không ghi đè category người dùng.
+- Không xóa category đã được transaction tham chiếu.
+- Không thay đổi lịch sử transaction khi cập nhật seed.
+- Không tạo category default theo từng user nếu chưa có yêu cầu nghiệp vụ.
+
+Ví dụ danh mục mặc định:
+
+| Category          | Type    |
+| ----------------- | ------- |
+| Salary            | income  |
+| Bonus             | income  |
+| Investment Income | income  |
+| Food & Beverage   | expense |
+| Transportation    | expense |
+| Shopping          | expense |
+| Entertainment     | expense |
+| Healthcare        | expense |
+| Education         | expense |
+| Utilities         | expense |
+| Other Expense     | expense |
+
+Đây là dữ liệu seed đề xuất, không phải danh sách danh mục bắt buộc được xác định trong SRS.
+
+### **Seed implementation**
+
+```javascript
+const DEFAULT_CATEGORIES = [
+  {
+    _id: new mongoose.Types.ObjectId(
+      "650000000000000000000001"
+    ),
+    name: "Salary",
+    normalizedName: "salary",
+    type: "income",
+    isDefault: true
+  },
+  {
+    _id: new mongoose.Types.ObjectId(
+      "650000000000000000000002"
+    ),
+    name: "Food & Beverage",
+    normalizedName: "food & beverage",
+    type: "expense",
+    isDefault: true
+  },
+  {
+    _id: new mongoose.Types.ObjectId(
+      "650000000000000000000003"
+    ),
+    name: "Transportation",
+    normalizedName: "transportation",
+    type: "expense",
+    isDefault: true
+  }
+];
+
+async function seedDefaultCategories() {
+  for (const category of DEFAULT_CATEGORIES) {
+    await Category.updateOne(
+      {
+        _id: category._id,
+        userId: null
+      },
+      {
+        $setOnInsert: {
+          ...category,
+          userId: null,
+          status: "active",
+          version: 1,
+          createdAt: new Date(),
+          updatedAt: new Date()
+        }
+      },
+      {
+        upsert: true
+      }
+    );
+  }
+}
+```
+
+Cần bảo đảm migration đã tạo unique identity cho system category trước khi chạy seed.
+
+## **9.4. Migration Rollback Strategy**
+
+| Migration            | Rollback Strategy                                          |
+| -------------------- | ---------------------------------------------------------- |
+| Create collection    | Drop collection chỉ khi chắc chắn không có dữ liệu cần giữ |
+| Create index         | Drop index tương ứng                                       |
+| Add validator        | Restore validator cũ                                       |
+| Add nullable field   | Không cần xóa field                                        |
+| Add enum value       | Không rollback nếu đã có document sử dụng giá trị mới      |
+| Money type migration | Forward migration ưu tiên                                  |
+| Ledger migration     | Không xóa dữ liệu đã ghi nhận                              |
+| Seed categories      | Chỉ rollback category chưa được tham chiếu                 |
+
+**DB-021:** Không thực hiện rollback bằng cách physical delete Ledger Entries hoặc Audit Logs đã được ghi nhận.
+
+Đối với migration tiền tệ, nên ưu tiên forward-only migration có kiểm tra:
+
+1. Kiểu BSON hiện tại.
+2. Số lượng document cần chuyển đổi.
+3. Giá trị min/max.
+4. Overflow.
+5. Tổng số dư trước migration.
+6. Tổng số dư sau migration.
+
+## **9.5. Database Backup & Recovery**
+
+[Cần chốt] CD-006, CD-007, CD-008
+
+Yêu cầu:
+
+- Backup phải có khả năng khôi phục dữ liệu.
+- Backup cần bảo đảm consistency giữa Transaction và Ledger.
+- Có restore drill.
+- Có kiểm tra indexes và validators sau restore.
+- Có kiểm tra owner references.
+- Có reconciliation sau restore.
+
+Chưa xác định RPO/RTO cụ thể vì SRS chưa phê duyệt các giá trị này.
+
+Truy vết: `TC-012`, `R12`.
+
+# **10. Verification & Test Matrix**
+
+## **10.1. Mapping TC-001 đến TC-012**
+
+| TC     | Scenario                       | Database Verification            | Expected Result             |
+| ------ | ------------------------------ | -------------------------------- | --------------------------- |
+| TC-001 | Negative transaction amount    | Validate amountMinor             | Reject                      |
+| TC-002 | Expense vượt số dư             | Ledger aggregation + CAS         | Reject theo CD-001 mặc định |
+| TC-003 | Transfer                       | Count entries + signed sum       | Hai entries, net = 0        |
+| TC-004 | Transfer DB operation thất bại | Transaction rollback             | Không có partial writes     |
+| TC-005 | User A truy cập User B wallet  | Owner-scoped query               | 404                         |
+| TC-006 | Duplicate Idempotency-Key      | Unique index + requestHash       | Không tạo duplicate         |
+| TC-007 | Reverse transaction            | Original + reversal ledger       | Net effect = 0              |
+| TC-008 | Edit transaction               | Reversal + replacement + audit   | Lịch sử nhất quán           |
+| TC-009 | Date boundary                  | UTC conversion + half-open range | Không lệch ngày             |
+| TC-010 | Category report                | Aggregate valid expense          | Tổng khớp Ledger            |
+| TC-011 | Concurrent expense             | Wallet CAS                       | Không overspend             |
+| TC-012 | Restore backup                 | Restore + reconciliation         | Đạt RPO/RTO đã duyệt        |
+
+## **10.2. Mapping INV-001 đến INV-010**
+
+| INV     | Verification                                           |
+| ------- | ------------------------------------------------------ |
+| INV-001 | Tính số dư từ Opening Balance Ledger + Ledger Entries  |
+| INV-002 | Thử update/delete Ledger Entry bằng runtime credential |
+| INV-003 | Inject failure giữa các bước financial write           |
+| INV-004 | Kiểm tra không có BSON Double trong money fields       |
+| INV-005 | Kiểm tra API amountMinor luôn là string                |
+| INV-006 | Kiểm tra toàn bộ repository query có owner scope       |
+| INV-007 | Gửi cùng Idempotency-Key nhiều lần                     |
+| INV-008 | Test timestamp UTC và date range `[from,to)`           |
+| INV-009 | Inject Audit insert failure                            |
+| INV-010 | Kiểm tra không tồn tại Ledger mutation endpoint        |
+
+## **10.3. Additional Database Integrity Tests**
+
+Các test bổ sung sử dụng mã `DB-TC-*`, không thay thế mã TC gốc.
+
+| ID        | Test                                           | Expected                  |
+| --------- | ---------------------------------------------- | ------------------------- |
+| DB-TC-001 | Insert Ledger Entry bằng Double                | Reject                    |
+| DB-TC-002 | Insert Ledger Entry với amount = 0             | Reject                    |
+| DB-TC-003 | Ledger Entry tham chiếu transaction khác owner | Reject                    |
+| DB-TC-004 | Transfer thiếu destination entry               | Transaction abort         |
+| DB-TC-005 | Reverse cùng transaction hai lần               | Chỉ một reversal          |
+| DB-TC-006 | Reverse Ledger Entry hai lần                   | Unique constraint reject  |
+| DB-TC-007 | Edit đồng thời cùng transaction                | Một request thắng CAS     |
+| DB-TC-008 | Replay cùng key khác payload                   | 409                       |
+| DB-TC-009 | Refresh token reuse                            | Revoke family theo policy |
+| DB-TC-010 | TTL cleanup idempotency                        | Xóa sau expiry            |
+| DB-TC-011 | TTL cleanup refresh token                      | Không xóa trước retention |
+| DB-TC-012 | Seed categories nhiều lần                      | Không duplicate           |
+| DB-TC-013 | Archived wallet transaction                    | Reject                    |
+| DB-TC-014 | Budget overlap                                 | Reject theo CD-002        |
+| DB-TC-015 | Long overflow                                  | Reject trước persistence  |
+
+## **10.4. Reconciliation Test Cases**
+
+Ví dụ test:
+
+```javascript
+async function verifyTransfer(transactionId) {
+  const entries = await LedgerEntry.find({
+    transactionId
+  });
+
+  if (entries.length !== 2) {
+    throw new Error("TRANSFER_LEDGER_COUNT_INVALID");
+  }
+
+  const net = entries.reduce(
+    (sum, entry) =>
+      sum + entry.amountMinor,
+    0n
+  );
+
+  if (net !== 0n) {
+    throw new Error("TRANSFER_LEDGER_UNBALANCED");
+  }
+}
+```
+
+Trong triển khai thực tế cần chuẩn hóa conversion từ BSON Long sang BigInt trước khi cộng.
+
+Đối với Reverse:
+
+```javascript
+async function verifyReversal(original, reversal) {
+  // Load original entries and reversal entries.
+  // Match each reversal by reversesLedgerEntryId.
+  // Verify inverse signed amount.
+  // Verify currency and wallet identity.
+}
+```
+
+Không chỉ kiểm tra tổng bằng 0 vì hai Ledger Entries sai wallet vẫn có thể tạo tổng bằng 0.
+
+# **11. Database Design Traceability**
+
+## **11.1. FR → Collection Mapping**
+
+| FR     | Module                | Collections                                                |
+| ------ | --------------------- | ---------------------------------------------------------- |
+| FR-001 | Register              | users, auditLogs                                           |
+| FR-002 | Authentication        | users, refreshTokens                                       |
+| FR-003 | Verification/Recovery | users, refreshTokens                                       |
+| FR-004 | Profile               | users                                                      |
+| FR-005 | Wallet                | wallets, ledgerEntries                                     |
+| FR-006 | Wallet Balance        | wallets, ledgerEntries                                     |
+| FR-007 | Category              | categories                                                 |
+| FR-008 | Income                | transactions, ledgerEntries, idempotencyRecords            |
+| FR-009 | Expense               | transactions, ledgerEntries, wallets, idempotencyRecords   |
+| FR-010 | Transfer              | transactions, ledgerEntries, wallets, idempotencyRecords   |
+| FR-011 | Edit/Adjust/Reverse   | transactions, ledgerEntries, auditLogs, idempotencyRecords |
+| FR-012 | Budget                | budgets, categories                                        |
+| FR-013 | Budget Usage          | budgets, transactions, ledgerEntries                       |
+| FR-014 | Dashboard             | wallets, transactions, ledgerEntries                       |
+| FR-015 | Cash Flow             | transactions, ledgerEntries                                |
+| FR-016 | Category Report       | transactions, ledgerEntries, categories                    |
+
+## **11.2. Risk Mapping**
+
+| Risk                                     | Database Control                            |
+| ---------------------------------------- | ------------------------------------------- |
+| R01 – Currency Precision                 | BSON Long + BigInt                          |
+| R02 – Balance Inconsistency              | Append-only Ledger + reconciliation         |
+| R03 – BOLA                               | Owner-scoped compound queries               |
+| R04 – Refresh Token Theft                | Hash + rotation + family                    |
+| R05 – Mongo Transaction Misconfiguration | Replica Set + ACID integration tests        |
+| R06 – Duplicate Retry                    | Idempotency unique index                    |
+| R07 – Slow Query                         | Compound indexes + explain                  |
+| R08 – Scope Creep                        | Fixed 9 collections                         |
+| R09 – OCR                                | Out-of-scope                                |
+| R10 – AI                                 | Out-of-scope                                |
+| R11 – Data Leakage                       | Audit redaction + least privilege           |
+| R12 – Backup Failure                     | Restore drill                               |
+| R13 – FX                                 | VND only                                    |
+| R14 – Third-party Dependency             | Không đưa email provider vào DB transaction |
+
+# **12. Handoff Checklist sang OpenAPI 3.x & Implementation**
+
+## **12.1. Database Design Freeze Checklist**
+
+**Implementation readiness**
+
+# **0/41**
+
+**A. Database Architecture**
+
+Chốt 9 collections MVP.
+
+Hoàn thiện Logical / Physical ERD.
+
+Xác định ownership và cardinality.
+
+Chốt Reference-based Document Model.
+
+Chốt Opening Balance Ledger Entry.
+
+Chốt Transfer 1 Transaction – 2 Ledger Entries.
+
+Chốt Adjust theo Delta + mandatory reason.
+
+Chốt Edit/Reverse theo compensating reversal.
+
+**B. Data Integrity**
+
+BSON Long cho money fields.
+
+BigInt cho tính toán tiền tệ.
+
+API serialize amountMinor thành decimal string.
+
+MongoDB JSON Schema validators.
+
+Append-only Ledger và Audit Logs.
+
+Reversal uniqueness constraints.
+
+Transfer và Reverse reconciliation.
+
+Owner consistency validation.
+
+**C. Index & Concurrency**
+
+Unique indexes.
+
+Compound indexes.
+
+Partial unique indexes.
+
+TTL indexes.
+
+Wallet balanceVersion CAS.
+
+Transaction version CAS.
+
+Idempotency claim/replay.
+
+Stable wallet lock ordering.
+
+Explain executionStats verification.
+
+**D. Security & Operations**
+
+MongoDB Replica Set.
+
+ACID integration tests.
+
+Least-privilege DB credentials.
+
+Không cấp update/delete cho Ledger và Audit.
+
+Refresh token family retention.
+
+Audit redaction.
+
+Backup and restore verification.
+
+Reconciliation alerting.
+
+**E. Migration & Testing**
+
+Migration scripts có version.
+
+Default category seed idempotent.
+
+Migration rollback/forward strategy.
+
+Test TC-001 đến TC-012.
+
+Verify INV-001 đến INV-010.
+
+Verify LED-001 đến LED-008.
+
+Test money overflow và serialization.
+
+Test concurrency và duplicate requests.
+
+Reset checklist
+
+## **12.2. Handoff sang OpenAPI 3.x**
+
+Các nội dung cần chuyển thành API contracts:
+
+| Database Design      | OpenAPI Contract                    |
+| -------------------- | ----------------------------------- |
+| BSON Long            | `amountMinor: string`               |
+| ObjectId             | `type: string`, pattern ObjectId    |
+| `version`            | `expectedVersion` / `If-Match`      |
+| `balanceVersion`     | Internal concurrency mechanism      |
+| `idempotencyRecords` | `Idempotency-Key` header            |
+| Transaction Reverse  | Reverse request/response schemas    |
+| Transaction Edit     | Edit request + replacement response |
+| Ledger append-only   | Không cung cấp Ledger mutation API  |
+| Owner-scoped queries | 404 masking                         |
+| Date UTC             | ISO-8601 / timezone contract        |
+| Category enum        | Income/Expense validation           |
+| Budget period        | Start/end exclusive boundary        |
+
+### **API endpoints cần triển khai**
+
+| Method    | Endpoint                    | Database Operations                             |
+| --------- | --------------------------- | ----------------------------------------------- |
+| POST      | `/auth/register`            | users                                           |
+| POST      | `/auth/login`               | users, refreshTokens                            |
+| POST      | `/auth/refresh`             | refreshTokens                                   |
+| POST      | `/auth/logout`              | refreshTokens                                   |
+| GET/PATCH | `/users/me`                 | users                                           |
+| GET/POST  | `/wallets`                  | wallets, transactions, ledgerEntries            |
+| GET/PATCH | `/wallets/:id`              | wallets, ledgerEntries                          |
+| POST      | `/wallets/:id/archive`      | wallets                                         |
+| GET/POST  | `/categories`               | categories                                      |
+| GET/PATCH | `/categories/:id`           | categories                                      |
+| GET/POST  | `/transactions`             | transactions, ledgerEntries, idempotencyRecords |
+| POST      | `/transactions/transfers`   | transactions, ledgerEntries, wallets            |
+| POST      | `/transactions/adjustments` | transactions, ledgerEntries, wallets            |
+| PATCH     | `/transactions/:id`         | transactions, ledgerEntries, auditLogs          |
+| POST      | `/transactions/:id/reverse` | transactions, ledgerEntries, auditLogs          |
+| GET       | `/transactions`             | transactions                                    |
+| GET/POST  | `/budgets`                  | budgets                                         |
+| GET/PATCH | `/budgets/:id`              | budgets                                         |
+| GET       | `/dashboard/summary`        | wallets, transactions, ledgerEntries            |
+| GET       | `/reports/cash-flow`        | transactions, ledgerEntries                     |
+| GET       | `/reports/categories`       | transactions, ledgerEntries, categories         |
+
+## **12.3. Recommended Implementation Order**
+
+MongoDB Replica Set SetupCollections and ValidatorsIndex CreationUser and AuthenticationWallet and CategoryLedger EngineIncome and ExpenseTransfer and AdjustReverse and EditIdempotency and AuditBudgetDashboard and ReportsReconciliation and SecurityTestsOpenAPI IntegrationVerification
+
+Thứ tự này ưu tiên hoàn thiện Ledger Engine trước khi triển khai Dashboard và Reports, tránh việc xây dựng báo cáo dựa trên dữ liệu số dư không đáng tin cậy.
+
+# **13. Final Architecture Decisions & Sign-off**
+
+## **13.1. Những quyết định đã chọn trong bản thiết kế**
+
+| Hạng mục               | Quyết định                                |
+| ---------------------- | ----------------------------------------- |
+| Database               | MongoDB Replica Set                       |
+| Data model             | Reference-based                           |
+| Money storage          | BSON Long                                 |
+| Application arithmetic | BigInt                                    |
+| API money              | Decimal string                            |
+| Currency               | VND                                       |
+| Opening Balance        | Opening Balance Ledger Entry              |
+| Transfer               | 1 Transaction + 2 Ledger Entries          |
+| Adjust                 | Signed delta + mandatory reason           |
+| Edit                   | Reversal + Replacement                    |
+| Reverse                | Compensating transaction                  |
+| Idempotency            | Unique owner + operation + keyHash        |
+| Refresh Token          | Token family + rotation + delayed cleanup |
+| Wallet concurrency     | balanceVersion CAS                        |
+| Document concurrency   | version                                   |
+| Ledger                 | Append-only                               |
+| Audit                  | Append-only                               |
+| Budget spent           | Derived from valid financial transactions |
+| Ownership              | Owner-scoped                              |
+| Database consistency   | ACID transactions                         |
+
+## **13.2. Các nội dung chưa được xem là phê duyệt cuối cùng**
+
+Pending approval
+
+1. CD-001 – Chính sách cho phép số dư âm.
+2. CD-004 – Refresh Token TTL và security retention.
+3. CD-006 – RPO.
+4. CD-007 – RTO.
+5. CD-008 – Backup retention.
+6. CD-014 – Idempotency TTL.
+7. CD-020 – Maximum amount nghiệp vụ và giới hạn API.
+
+Các giá trị mặc định đã được trình bày để phục vụ thiết kế và triển khai thử nghiệm, không thay thế quyết định phê duyệt sản phẩm.
+
+## **13.3. Kết luận kiến trúc**
+
+Database Design v1.0 sử dụng mô hình **MongoDB Reference-based + Append-only Ledger + ACID Multi-document Transactions**.
+
+Ba nguyên tắc quan trọng nhất:
+
+- **Financial correctness:** Số dư luôn được xác định từ Ledger Entries, không phụ thuộc vào cache hoặc giá trị số dư do client cung cấp.
+- **Historical integrity:** Giao dịch tài chính đã ghi nhận không bị xóa hoặc sửa trực tiếp; mọi thay đổi được thể hiện bằng compensating entries.
+- **Security and consistency:** Mọi financial write đều được kiểm soát bằng ownership, idempotency, optimistic concurrency và atomic transactions.
+
+Thiết kế này giữ đúng phạm vi 8 module P0 của PFMS, đồng thời tạo nền tảng dữ liệu để chuyển sang OpenAPI 3.x và Implementation mà không cần mở rộng sang các module Post-MVP.
+
+**Tài liệu tham chiếu:** PFMS_SRS_v1.0, phần 0.3–0.5, 4.1–4.13, 5.8, 6.5–6.7 và 7; PRD v1.0, phần 1–2.&#x20;
+
+PFMS_SRS_v1.0.MD.txt
+
+PFMS_SRS_v1.0.MD.txt
+
+PFMS_SRS_v1.0.MD.txt
+
+
+
+**Trạng thái đề xuất:** Database Design v1.0 – Ready for Technical Review. Chưa nên đánh dấu Production Implementation Ready cho đến khi các Critical Decision được phê duyệt và các kiểm thử database bắt buộc vượt qua.
